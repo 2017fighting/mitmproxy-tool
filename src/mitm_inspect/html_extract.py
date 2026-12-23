@@ -853,6 +853,20 @@ def _extract_scripts_patterns(
     return states, redirects, submit_targets, generic_submit
 
 
+_HAS_SCRIPT_RE = re.compile(r"<script\b", re.IGNORECASE)
+_HAS_FORM_RE = re.compile(r"<form\b", re.IGNORECASE)
+_HAS_INPUT_RE = re.compile(r"<input\b", re.IGNORECASE)
+
+
+def _pos_in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    for a, b in spans:
+        if pos < a:
+            return False
+        if pos < b:
+            return True
+    return False
+
+
 def extract_html(
     text: str,
     *,
@@ -863,14 +877,13 @@ def extract_html(
 ) -> HtmlExtractionResult:
     """Extract forms, inputs, 4 targeted `<script>` patterns, and Vue template stats from HTML."""
     raw_bytes = len(text.encode("utf-8"))
-    lower = text.lower()
 
     title_m = _TITLE_TAG_RE.search(text[:16384])
     title = " ".join(html_stdlib.unescape(title_m.group(1)).split())[:120] if title_m else None
 
-    has_form = "<form" in lower
-    has_script = "<script" in lower
-    has_input = "<input" in lower
+    has_script = _HAS_SCRIPT_RE.search(text) is not None
+    has_form = _HAS_FORM_RE.search(text) is not None
+    has_input = _HAS_INPUT_RE.search(text) is not None
 
     if not (has_form or has_script or has_input):
         return HtmlExtractionResult(
@@ -895,11 +908,11 @@ def extract_html(
     skipped_templates_bytes = 0
     json_scripts: list[tuple[dict[str, str], str]] = []
     inline_scripts: list[tuple[dict[str, str], str]] = []
+    script_spans: list[tuple[int, int]] = []
 
     if has_script:
-        def _collect_script(match: re.Match[str]) -> str:
-            nonlocal scripts_total, scripts_inline, scripts_external
-            nonlocal skipped_templates_count, skipped_templates_bytes
+        for match in _SCRIPT_BLOCK_RE.finditer(text):
+            script_spans.append((match.start(), match.end()))
             scripts_total += 1
             attrs = _parse_tag_attrs(match.group(1))
             body = match.group(2)
@@ -908,10 +921,10 @@ def extract_html(
             if stype == "text/x-template":
                 skipped_templates_count += 1
                 skipped_templates_bytes += len(body.encode("utf-8"))
-                return ""
+                continue
             if attrs.get("src"):
                 scripts_external += 1
-                return ""
+                continue
             scripts_inline += 1
             stripped = body.strip()
             if stripped:
@@ -922,11 +935,6 @@ def extract_html(
                     json_scripts.append((attrs, stripped))
                 else:
                     inline_scripts.append((attrs, stripped))
-            return ""
-
-        non_script_html = _SCRIPT_BLOCK_RE.sub(_collect_script, text)
-    else:
-        non_script_html = text
 
     states, redirects, submit_targets, generic_submit = _extract_scripts_patterns(
         json_scripts,
@@ -935,25 +943,30 @@ def extract_html(
         script_memo=script_memo,
     )
 
-    # Parse `<form>` and `<input>` via real `html.parser.HTMLParser` (only feeding relevant slices)
+    # Parse `<form>` and `<input>` via real `html.parser.HTMLParser` (excluding matches inside `<script>`)
     raw_forms: list[_RawFormBuilder] = []
     standalone_inputs: list[HtmlInput] = []
     if has_form or has_input:
         form_spans: list[tuple[int, int]] = []
         snippets: list[str] = []
         if has_form:
-            for fm in _FORM_BLOCK_RE.finditer(non_script_html):
+            for fm in _FORM_BLOCK_RE.finditer(text):
+                if _pos_in_spans(fm.start(), script_spans):
+                    continue
                 form_spans.append((fm.start(), fm.end()))
                 snippets.append(fm.group(0))
-            if not form_spans and "<form" in non_script_html.lower():
-                # Unclosed <form> fragment fallback: feed from first <form onward
-                idx_f = non_script_html.lower().find("<form")
-                snippets.append(non_script_html[idx_f:])
-                form_spans.append((idx_f, len(non_script_html)))
+            if not form_spans:
+                # Unclosed <form> fragment fallback: find first <form outside <script>
+                for fm_open in _HAS_FORM_RE.finditer(text):
+                    if not _pos_in_spans(fm_open.start(), script_spans):
+                        idx_f = fm_open.start()
+                        snippets.append(text[idx_f:])
+                        form_spans.append((idx_f, len(text)))
+                        break
         if has_input:
-            for im in _INPUT_TAG_RE.finditer(non_script_html):
+            for im in _INPUT_TAG_RE.finditer(text):
                 pos_s = im.start()
-                if any(a <= pos_s < b for a, b in form_spans):
+                if _pos_in_spans(pos_s, script_spans) or _pos_in_spans(pos_s, form_spans):
                     continue
                 snippets.append(im.group(0))
 

@@ -274,6 +274,8 @@ def sanitize_str(value: str | bytes | None) -> str:
         return ""
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
+    if value.isascii():
+        return value
     try:
         value.encode("utf-8")
         return value

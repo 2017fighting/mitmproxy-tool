@@ -182,34 +182,30 @@ def _classify_decoded_text(text: str) -> tuple[str, Any, str] | None:
     return None
 
 
+_HAS_UPPER_RE = re.compile(r"[A-Z]")
+_HAS_LOWER_RE = re.compile(r"[a-z]")
+_HAS_DIGIT_RE = re.compile(r"[0-9]")
+_HAS_B64_SYM_RE = re.compile(r"[+/_=-]")
+
+
 def _looks_like_base64_candidate(value: str) -> bool:
     n = len(value)
     if n < 16:
         return False
     if value.startswith(("http://", "https://", "/")):
         return False
-    if _UUID_RE.match(value):
+    if "=" not in value and (n % 4) == 1:
         return False
     if not _B64_FULL_RE.match(value):
         return False
-    # Reject strings with invalid base64 length (mod 4 == 1 cannot be valid base64)
-    if "=" not in value and (n % 4) == 1:
+    if n == 36 and _UUID_RE.match(value):
         return False
-    # Require mixed character classes so plain English words or integers don't get tried
-    has_upper = False
-    has_lower = False
-    has_digit = False
-    has_sym = False
-    for ch in value:
-        if "A" <= ch <= "Z":
-            has_upper = True
-        elif "a" <= ch <= "z":
-            has_lower = True
-        elif "0" <= ch <= "9":
-            has_digit = True
-        else:
-            has_sym = True
-    classes = int(has_upper) + int(has_lower) + int(has_digit) + int(has_sym)
+    classes = (
+        int(_HAS_UPPER_RE.search(value) is not None)
+        + int(_HAS_LOWER_RE.search(value) is not None)
+        + int(_HAS_DIGIT_RE.search(value) is not None)
+        + int(_HAS_B64_SYM_RE.search(value) is not None)
+    )
     return classes >= 2
 
 
