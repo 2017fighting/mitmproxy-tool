@@ -86,6 +86,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exclude flows for this host (repeatable or comma-separated).",
     )
     p_overview.add_argument(
+        "--all",
+        dest="show_all",
+        action="store_true",
+        help="Show all flows without noise filtering or collapsing.",
+    )
+    p_overview.add_argument(
+        "--include-static",
+        dest="include_static",
+        action="store_true",
+        help="Include static assets in the timeline while keeping other noise filters active.",
+    )
+    p_overview.add_argument(
         "--limit",
         type=int,
         default=DEFAULT_TIMELINE_LIMIT,
@@ -194,6 +206,8 @@ def _handle_overview(args: argparse.Namespace) -> int:
     options = OverviewOptions(
         hosts=_parse_host_list(args.host),
         exclude_hosts=_parse_host_list(args.exclude_host),
+        show_all=bool(args.show_all),
+        include_static=bool(args.include_static),
         limit=args.limit,
         offset=args.offset,
     )
