@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -76,6 +77,7 @@ class OverviewReport:
     total_timeline: int
     noise_filtered_total: int
     noise_by_reason: dict[str, int]
+    options: OverviewOptions
 
 
 @dataclass(frozen=True)
@@ -405,7 +407,7 @@ def query_overview(conn: sqlite3.Connection, options: OverviewOptions) -> Overvi
     """Query the SQLite Index for Host Summary Table and paginated chronological timeline."""
     meta = read_meta(conn)
     if meta is None:
-        raise RuntimeError("Index database is missing `meta` row")
+        raise RuntimeError("Index is missing `meta` row")
 
     base_row = conn.execute("SELECT MIN(ts_start) AS min_ts FROM flows").fetchone()
     base_ts = float(base_row["min_ts"]) if base_row and base_row["min_ts"] is not None else 0.0
@@ -508,6 +510,7 @@ def query_overview(conn: sqlite3.Connection, options: OverviewOptions) -> Overvi
         total_timeline=total_timeline,
         noise_filtered_total=noise_filtered_total,
         noise_by_reason=noise_by_reason,
+        options=options,
     )
 
 
@@ -612,14 +615,27 @@ def format_overview_text(report: OverviewReport, *, display_file: str) -> str:
         footer_lines.append(f"Filtered {report.noise_filtered_total} noise: {breakdown}")
 
     shown_end = report.offset + len(report.timeline)
-    has_more = shown_end < report.total_timeline
-    if has_more or report.offset > 0:
+    has_more = report.limit >= 1 and shown_end < report.total_timeline
+    if report.limit >= 1 and (has_more or report.offset > 0):
         if has_more:
             next_offset = report.offset + report.limit
+            opts = report.options
+            flag_parts: list[str] = []
+            if opts.show_all:
+                flag_parts.append("--all")
+            if opts.include_static:
+                flag_parts.append("--include-static")
+            for host in opts.hosts:
+                flag_parts.extend(["--host", shlex.quote(host)])
+            for host in opts.exclude_hosts:
+                flag_parts.extend(["--exclude-host", shlex.quote(host)])
+            flag_suffix = (" " + " ".join(flag_parts)) if flag_parts else ""
+            display_arg = shlex.quote(display_file)
             footer_lines.append(
                 f"Showing {report.offset + 1}-{shown_end} of {report.total_timeline} flows "
                 f"(cap {report.limit}). Next page: "
-                f"mitm-inspect overview {display_file} --offset {next_offset} --limit {report.limit}"
+                f"mitm-inspect overview {display_arg} "
+                f"--offset {next_offset} --limit {report.limit}{flag_suffix}"
                 "  (or narrow with --host <host>)"
             )
         else:

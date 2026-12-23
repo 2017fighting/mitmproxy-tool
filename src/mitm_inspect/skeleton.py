@@ -710,26 +710,11 @@ def build_json_skeleton(
     if len(best_text.encode("utf-8")) > max_bytes and max_bytes >= 64:
         lines = best_text.splitlines()
         if len(lines) > 3:
-            kept_head = [lines[0]]
-            kept_tail = [lines[-1]]
-            marker = "  ... (budget limit reached; pass --max-bytes or --keys)"
-            # Greedily add head + tail lines alternately
-            lo, hi = 1, len(lines) - 2
-            while lo <= hi:
-                cand_lines = kept_head + [lines[lo]] + [marker] + kept_tail
-                if len("\n".join(cand_lines).encode("utf-8")) <= max_bytes:
-                    kept_head.append(lines[lo])
-                    lo += 1
-                else:
-                    break
-                if lo <= hi:
-                    cand_lines = kept_head + [marker, lines[hi]] + kept_tail
-                    if len("\n".join(cand_lines).encode("utf-8")) <= max_bytes:
-                        kept_tail.insert(0, lines[hi])
-                        hi -= 1
-                    else:
-                        break
-            best_text = "\n".join(kept_head + [marker] + kept_tail)
+            best_text = fit_lines_preserving_ends(
+                lines,
+                max_bytes=max_bytes,
+                marker="  ... (budget limit reached; pass --max-bytes or --keys)",
+            )
         if len(best_text.encode("utf-8")) > max_bytes:
             encoded = best_text.encode("utf-8")[: max(0, max_bytes - 3)]
             best_text = encoded.decode("utf-8", errors="ignore") + "..."
@@ -747,15 +732,43 @@ def build_json_skeleton(
 # --- Form & HTML Structural Skeletons ---
 
 
-def _extract_multipart_boundary(content_type: str | None, text: str) -> str | None:
-    if content_type:
-        m = re.search(r'boundary=(?:"([^"]+)"|([^\s;]+))', content_type, re.IGNORECASE)
-        if m:
-            return m.group(1) or m.group(2)
-    first_line = text.splitlines()[0].strip() if text else ""
-    if first_line.startswith("--") and len(first_line) > 2:
-        return first_line[2:]
-    return None
+def fit_lines_preserving_ends(
+    lines: list[str],
+    *,
+    max_bytes: int,
+    marker: str = "  ... (omitted to fit budget)",
+    truncate_suffix: str = "...",
+) -> str:
+    """Join `lines` within `max_bytes`, greedily keeping head and tail lines around `marker`."""
+    full = "\n".join(lines)
+    if len(full.encode("utf-8")) <= max_bytes:
+        return full
+    if len(lines) <= 2:
+        encoded = full.encode("utf-8")[: max(0, max_bytes - len(truncate_suffix))]
+        return encoded.decode("utf-8", errors="ignore") + truncate_suffix
+
+    kept_head = [lines[0]]
+    kept_tail = [lines[-1]]
+    lo, hi = 1, len(lines) - 2
+    while lo <= hi:
+        cand = "\n".join(kept_head + [lines[lo], marker] + kept_tail)
+        if len(cand.encode("utf-8")) <= max_bytes:
+            kept_head.append(lines[lo])
+            lo += 1
+        else:
+            break
+        if lo <= hi:
+            cand = "\n".join(kept_head + [marker, lines[hi]] + kept_tail)
+            if len(cand.encode("utf-8")) <= max_bytes:
+                kept_tail.insert(0, lines[hi])
+                hi -= 1
+            else:
+                break
+    result = "\n".join(kept_head + [marker] + kept_tail)
+    if len(result.encode("utf-8")) > max_bytes:
+        encoded = result.encode("utf-8")[: max(0, max_bytes - len(truncate_suffix))]
+        result = encoded.decode("utf-8", errors="ignore") + truncate_suffix
+    return result
 
 
 def build_form_skeleton(
@@ -807,7 +820,7 @@ def build_form_skeleton(
             size_suffix = "" if item["preview"].endswith("B>") else f" ({item['size_bytes']}B)"
             lines.append(f"  {item['name']}{extra}: {item['preview']}{size_suffix}")
 
-    rendered = _fit_lines_preserving_ends(lines, max_bytes=max_bytes)
+    rendered = fit_lines_preserving_ends(lines, max_bytes=max_bytes)
     return SkeletonResult(
         text=rendered,
         structure={"kind": kind, "field_count": len(fields_info), "fields": fields_info},
@@ -936,7 +949,7 @@ def build_html_skeleton(
     if len(parser.forms) > 6:
         lines.append(f"  ... (+{len(parser.forms) - 6} more forms)")
 
-    rendered = _fit_lines_preserving_ends(lines, max_bytes=max_bytes)
+    rendered = fit_lines_preserving_ends(lines, max_bytes=max_bytes)
     structure = {
         "title": title or None,
         "size_bytes": raw_bytes,
@@ -959,31 +972,3 @@ def build_html_skeleton(
         raw_bytes=raw_bytes,
     )
 
-
-def _fit_lines_preserving_ends(lines: list[str], *, max_bytes: int) -> str:
-    full = "\n".join(lines)
-    if len(full.encode("utf-8")) <= max_bytes:
-        return full
-    if len(lines) <= 2:
-        encoded = full.encode("utf-8")[: max(0, max_bytes - 3)]
-        return encoded.decode("utf-8", errors="ignore") + "..."
-
-    kept_head = [lines[0]]
-    kept_tail = [lines[-1]]
-    marker = "  ... (omitted to fit budget)"
-    lo, hi = 1, len(lines) - 2
-    while lo <= hi:
-        cand = "\n".join(kept_head + [lines[lo], marker] + kept_tail)
-        if len(cand.encode("utf-8")) <= max_bytes:
-            kept_head.append(lines[lo])
-            lo += 1
-        else:
-            break
-        if lo <= hi:
-            cand = "\n".join(kept_head + [marker, lines[hi]] + kept_tail)
-            if len(cand.encode("utf-8")) <= max_bytes:
-                kept_tail.insert(0, lines[hi])
-                hi -= 1
-            else:
-                break
-    return "\n".join(kept_head + [marker] + kept_tail)

@@ -285,7 +285,7 @@ def decode_ws_payload(payload: bytes, *, is_text: bool) -> DecodedWsPayload:
 def extract_ws_searchable_text(payload: bytes, *, is_text: bool) -> str | None:
     """Return UTF-8 searchable text for text/JSON/SignalR WS frames, or None for opaque binary.
 
-    Intended for downstream FTS5 indexing (Ticket 06) and Provenance search (Ticket 07).
+    Intended for downstream FTS5 indexing and Provenance search.
     """
     decoded = decode_ws_payload(payload, is_text=is_text)
     if decoded.format in ("signalr-json", "json"):

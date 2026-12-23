@@ -516,13 +516,32 @@ def _js_literal_to_json(raw: str) -> str:
             i = j
             continue
 
+        # Comma: drop trailing commas before `}` or `]` outside strings/comments
+        if ch == ",":
+            j = i + 1
+            while j < n:
+                c = raw[j]
+                if c in " \t\r\n":
+                    j += 1
+                    continue
+                if c == "/" and j + 1 < n:
+                    if raw[j + 1] == "/":
+                        nl = raw.find("\n", j + 2)
+                        j = n if nl == -1 else nl + 1
+                        continue
+                    if raw[j + 1] == "*":
+                        end_c = raw.find("*/", j + 2)
+                        j = n if end_c == -1 else end_c + 2
+                        continue
+                break
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
+
         out.append(ch)
         i += 1
 
-    cleaned = "".join(out)
-    # Remove trailing commas before `}` or `]`
-    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
-    return cleaned
+    return "".join(out)
 
 
 _JSON_DECODER = json.JSONDecoder()

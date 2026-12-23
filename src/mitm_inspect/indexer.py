@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 import sqlite3
 import time
 import zlib
@@ -286,25 +288,60 @@ def _extract_ws_messages(ws: Any) -> list[_ExtractedWsMessage]:
 
 
 _LARGE_JSON_ARTIFACT_THRESHOLD = 8192
+_HTML_TAG_SCAN_RE = re.compile(
+    r"<(?:!doctype\b|html\b|head\b|body\b|form\b|input\b|script\b|div\b|table\b|iframe\b)",
+    re.IGNORECASE,
+)
+_LARGE_JSON_B64_HTML_PREFIXES = tuple(
+    base64.urlsafe_b64encode(tag).decode("ascii")[:6]
+    for tag in (
+        b"<form",
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<input",
+        b"<script",
+        b"<div",
+        b"<table",
+        b"<iframe",
+        b"<!DOCTYPE",
+        b"<!doctype",
+        b"<FORM",
+        b"<HTML",
+        b"<HEAD",
+        b"<BODY",
+        b"<INPUT",
+        b"<SCRIPT",
+        b"<DIV",
+        b"<TABLE",
+        b"<IFRAME",
+    )
+)
+_LARGE_JSON_B64_ARRAY_PREFIXES = ("W3", "W2", "Wy", "Wz", "Ww", "W1")
+_LARGE_JSON_B64_SCAN_RE = re.compile(
+    "|".join(
+        re.escape(prefix)
+        for prefix in (*_LARGE_JSON_B64_HTML_PREFIXES, *_LARGE_JSON_B64_ARRAY_PREFIXES)
+    )
+)
 
 
 def _json_text_may_contain_artifacts(text: str) -> bool:
     """Fast pre-check before parsing large JSON bodies for embedded HTML or encoded blobs."""
     if (
-        "eyJ" in text
-        or "H4sI" in text
+        "eyJ" in text  # Base64 JSON object (`{"`)
+        or "H4sI" in text  # Base64url(gzip)
         or "%7B" in text
         or "%7b" in text
+        or "%5B" in text
+        or "%5b" in text
         or "%3C" in text
         or "%3c" in text
-        or "<form" in text
-        or "<FORM" in text
-        or "<html" in text
-        or "<HTML" in text
     ):
         return True
-    lower_head = text[:4096].lower()
-    return "<form" in lower_head or "<html" in lower_head or "<!doctype" in lower_head
+    if _LARGE_JSON_B64_SCAN_RE.search(text) is not None:
+        return True
+    return _HTML_TAG_SCAN_RE.search(text) is not None
 
 
 def _collect_json_body_artifacts(
@@ -331,8 +368,7 @@ def _collect_json_body_artifacts(
         if len(val) < 16:
             return
         if "<" in val and ">" in val and found_html < 16:
-            head = val[:512].lower()
-            if "<form" in head or "<html" in head or "<!doctype" in head or "<input" in head or "<script" in head:
+            if _HTML_TAG_SCAN_RE.search(val):
                 ext = extract_html(
                     val,
                     source_path=child_path,
@@ -348,6 +384,20 @@ def _collect_json_body_artifacts(
                                 locator=f"json:{child_path}#form[{idx}]",
                                 decoded_text=json.dumps(
                                     form.to_dict(), ensure_ascii=False, separators=(",", ":")
+                                ),
+                            )
+                        )
+                    for idx, inp in enumerate(ext.standalone_inputs):
+                        if not (inp.is_hidden or inp.decoded is not None):
+                            continue
+                        loc = f"input.{inp.name}" if inp.name else f"input[{idx}]"
+                        artifacts.append(
+                            _ExtractedArtifactRow(
+                                side=side,
+                                kind="html_input",
+                                locator=f"json:{child_path}#{loc}",
+                                decoded_text=json.dumps(
+                                    inp.to_dict(), ensure_ascii=False, separators=(",", ":")
                                 ),
                             )
                         )
@@ -935,9 +985,16 @@ def build_index_db(
                     script_memo,
                 )
             tags = list(item.feature_tags)
-            if cls.html_form_count > 0:
+            html_form_count = sum(
+                1
+                for art in item.artifacts
+                if art.kind == "html_form"
+                and art.side == "resp"
+                and not art.locator.startswith("json:")
+            )
+            if html_form_count > 0:
                 tags = [
-                    f"HTML(form×{cls.html_form_count})" if t == "HTML" else t
+                    f"HTML(form×{html_form_count})" if t == "HTML" else t
                     for t in tags
                 ]
             if cls.noise_reason == "polling" and "polling" not in tags:
