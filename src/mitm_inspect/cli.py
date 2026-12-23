@@ -1,0 +1,346 @@
+"""CLI entry point and stateless file addressing for `mitm-inspect`."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from mitm_inspect import __version__
+from mitm_inspect.cache import (
+    clear_cache,
+    ensure_index,
+    list_cache,
+    resolve_cache_dir,
+)
+from mitm_inspect.errors import MitmInspectError, UsageError
+from mitm_inspect.overview import (
+    DEFAULT_TIMELINE_LIMIT,
+    OverviewOptions,
+    format_bytes,
+    format_overview_text,
+    overview_to_dict,
+    query_overview,
+)
+from mitm_inspect.schema import open_db
+
+MITM_FILE_ENV = "MITM_FILE"
+
+
+def _add_shared_flags(parser: argparse.ArgumentParser, *, suppress_defaults: bool) -> None:
+    default_val = argparse.SUPPRESS if suppress_defaults else None
+    parser.add_argument(
+        "-f",
+        "--file",
+        dest="file_flag",
+        default=default_val,
+        metavar="CAPTURE",
+        help="Path to .mitm Capture file (alternative to positional arg or MITM_FILE).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        default=default_val,
+        metavar="DIR",
+        help="Override Index cache directory (default: $XDG_CACHE_HOME/mitm-analyzer).",
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mitm-inspect",
+        description="AI-native CLI tool for inspecting mitmproxy .mitm captures.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    _add_shared_flags(parser, suppress_defaults=False)
+
+    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    # 1. overview
+    p_overview = subparsers.add_parser(
+        "overview",
+        help="Show full Host Summary Table and compact chronological Flow timeline.",
+    )
+    _add_shared_flags(p_overview, suppress_defaults=True)
+    p_overview.add_argument(
+        "file_pos",
+        nargs="?",
+        default=None,
+        metavar="CAPTURE",
+        help="Path to .mitm Capture file (or pass -f/--file or set MITM_FILE).",
+    )
+    p_overview.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        help="Include only flows for this host (repeatable or comma-separated).",
+    )
+    p_overview.add_argument(
+        "--exclude-host",
+        action="append",
+        default=[],
+        help="Exclude flows for this host (repeatable or comma-separated).",
+    )
+    p_overview.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_TIMELINE_LIMIT,
+        help=f"Maximum timeline rows to display (default: {DEFAULT_TIMELINE_LIMIT}).",
+    )
+    p_overview.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Timeline pagination offset (default: 0).",
+    )
+    p_overview.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON to stdout.",
+    )
+
+    # 2. cache <list|clear|rebuild>
+    p_cache = subparsers.add_parser(
+        "cache",
+        help="Manage cached SQLite Indexes (list, clear, rebuild).",
+    )
+    _add_shared_flags(p_cache, suppress_defaults=True)
+    cache_sub = p_cache.add_subparsers(dest="cache_action", metavar="ACTION")
+
+    p_cache_list = cache_sub.add_parser("list", help="List cached Indexes.")
+    _add_shared_flags(p_cache_list, suppress_defaults=True)
+    p_cache_list.add_argument("--json", dest="as_json", action="store_true")
+
+    p_cache_clear = cache_sub.add_parser(
+        "clear",
+        help="Clear all cached Indexes, or only the Index for a specific Capture.",
+    )
+    _add_shared_flags(p_cache_clear, suppress_defaults=True)
+    p_cache_clear.add_argument("file_pos", nargs="?", default=None, metavar="CAPTURE")
+    p_cache_clear.add_argument("--json", dest="as_json", action="store_true")
+
+    p_cache_rebuild = cache_sub.add_parser(
+        "rebuild",
+        help="Force-rebuild the cached Index for a Capture.",
+    )
+    _add_shared_flags(p_cache_rebuild, suppress_defaults=True)
+    p_cache_rebuild.add_argument("file_pos", nargs="?", default=None, metavar="CAPTURE")
+    p_cache_rebuild.add_argument("--json", dest="as_json", action="store_true")
+
+    return parser
+
+
+def resolve_capture_path(
+    file_pos: str | None,
+    file_flag: str | None,
+    *,
+    allow_env: bool = True,
+    required: bool = True,
+) -> Path | None:
+    """Resolve the `.mitm` Capture path statelessly (positional / -f / MITM_FILE)."""
+    if file_pos and file_flag and Path(file_pos).expanduser() != Path(file_flag).expanduser():
+        raise UsageError(
+            f"Conflicting capture paths provided: positional '{file_pos}' vs --file '{file_flag}'"
+        )
+    chosen = file_pos or file_flag
+    if not chosen and allow_env:
+        chosen = os.environ.get(MITM_FILE_ENV, "").strip() or None
+    if not chosen:
+        if required:
+            raise UsageError(
+                f"No capture file specified. Pass <capture.mitm>, -f/--file, or set {MITM_FILE_ENV}."
+            )
+        return None
+    return Path(chosen).expanduser()
+
+
+def _parse_host_list(values: list[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in values:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return tuple(out)
+
+
+def _handle_overview(args: argparse.Namespace) -> int:
+    if args.limit < 0:
+        raise UsageError("--limit must be >= 0")
+    if args.offset < 0:
+        raise UsageError("--offset must be >= 0")
+
+    capture_path = resolve_capture_path(
+        getattr(args, "file_pos", None),
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
+
+    idx = ensure_index(capture_path, cache_dir=getattr(args, "cache_dir", None))
+    if idx.rebuilt:
+        ms = idx.build_ms or 0.0
+        print(
+            f"Indexed {idx.meta.total_flows} flows in {ms:.0f} ms ({idx.db_path})",
+            file=sys.stderr,
+        )
+
+    options = OverviewOptions(
+        hosts=_parse_host_list(args.host),
+        exclude_hosts=_parse_host_list(args.exclude_host),
+        limit=args.limit,
+        offset=args.offset,
+    )
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_overview(conn, options)
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(overview_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_overview_text(report, display_file=str(capture_path)))
+    return 0
+
+
+def _handle_cache(args: argparse.Namespace) -> int:
+    action = getattr(args, "cache_action", None)
+    if not action:
+        raise UsageError("Specify a cache action: list, clear, or rebuild.")
+
+    cache_dir = resolve_cache_dir(getattr(args, "cache_dir", None))
+    as_json = bool(getattr(args, "as_json", False))
+
+    if action == "list":
+        entries = list_cache(cache_dir)
+        if as_json:
+            payload: dict[str, Any] = {
+                "cache_dir": str(cache_dir),
+                "total_size_bytes": sum(e.index_size_bytes for e in entries),
+                "entries": [
+                    {
+                        "cache_key": e.cache_key,
+                        "db_path": str(e.db_path),
+                        "index_size_bytes": e.index_size_bytes,
+                        "last_used_ts": round(e.last_used_ts, 3),
+                        "source_path": e.meta.source_path if e.meta else None,
+                        "total_flows": e.meta.total_flows if e.meta else None,
+                        "schema_version": e.meta.schema_version if e.meta else None,
+                    }
+                    for e in entries
+                ],
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            return 0
+
+        if not entries:
+            print(f"Cache directory: {cache_dir} (empty)")
+            return 0
+
+        total_bytes = sum(e.index_size_bytes for e in entries)
+        print(
+            f"Cache directory: {cache_dir} | {len(entries)} index(es) | "
+            f"{format_bytes(total_bytes)}"
+        )
+        for e in entries:
+            ts_str = dt.datetime.fromtimestamp(e.last_used_ts).strftime("%Y-%m-%d %H:%M:%S")
+            src = e.meta.source_path if e.meta else "<unreadable>"
+            flows_str = f"{e.meta.total_flows} flows" if e.meta else "?"
+            ver_str = f"v{e.meta.schema_version}" if e.meta else "v?"
+            print(
+                f"  {e.cache_key[:12]}  {format_bytes(e.index_size_bytes):>6}  "
+                f"{flows_str:>10}  {ver_str:<3}  {ts_str}  {src}"
+            )
+        return 0
+
+    if action == "clear":
+        # Only target a single capture when explicitly provided via positional arg or -f/--file.
+        target = resolve_capture_path(
+            getattr(args, "file_pos", None),
+            getattr(args, "file_flag", None),
+            allow_env=False,
+            required=False,
+        )
+        removed = clear_cache(cache_dir, capture_path=target)
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "cache_dir": str(cache_dir),
+                        "removed_count": len(removed),
+                        "removed": [str(p) for p in removed],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"Cleared {len(removed)} cached index file(s) from {cache_dir}.")
+        return 0
+
+    if action == "rebuild":
+        target = resolve_capture_path(
+            getattr(args, "file_pos", None),
+            getattr(args, "file_flag", None),
+            allow_env=True,
+            required=True,
+        )
+        assert target is not None
+        idx = ensure_index(target, cache_dir=cache_dir, force_rebuild=True)
+        ms = idx.build_ms or 0.0
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "rebuilt": idx.rebuilt,
+                        "db_path": str(idx.db_path),
+                        "source_path": idx.meta.source_path,
+                        "total_flows": idx.meta.total_flows,
+                        "schema_version": idx.meta.schema_version,
+                        "build_ms": round(ms, 2),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(
+                f"Rebuilt index for {target.name}: {idx.meta.total_flows} flows "
+                f"in {ms:.0f} ms -> {idx.db_path}"
+            )
+        return 0
+
+    raise UsageError(f"Unknown cache action: {action}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the `mitm-inspect` CLI and return a POSIX exit status code."""
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+
+    if not args.command:
+        parser.print_help(sys.stderr)
+        return 2
+
+    try:
+        if args.command == "overview":
+            return _handle_overview(args)
+        if args.command == "cache":
+            return _handle_cache(args)
+        raise UsageError(f"Unknown command: {args.command}")
+    except MitmInspectError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
