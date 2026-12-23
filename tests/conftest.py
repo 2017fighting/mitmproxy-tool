@@ -9,6 +9,8 @@ from mitmproxy.flow import Flow
 from mitmproxy.http import HTTPFlow, Headers, Request, Response
 from mitmproxy.io import FlowWriter
 from mitmproxy.test import tflow
+from mitmproxy.websocket import WebSocketData, WebSocketMessage
+from wsproto.frame_protocol import Opcode
 
 
 REAL_CORPUS_PATH = Path(
@@ -110,4 +112,36 @@ def make_tcp_flow(
     flow.client_conn.timestamp_start = ts_start
     flow.client_conn.timestamp_end = ts_end
     flow.server_conn.address = (server_host, server_port)
+    return flow
+
+
+def make_ws_flow(
+    *,
+    host_ip: str = "10.0.0.5",
+    pretty_host: str = "ws.example.com",
+    path: str = "/hub",
+    ts_start: float = 1700000000.0,
+    ws_ts_end: float | None = None,
+    messages: Iterable[tuple[bool, bool, bytes, float | None]] = (),
+) -> HTTPFlow:
+    """Create a realistic WebSocket HTTPFlow with custom TEXT/BINARY frames.
+
+    Each item in `messages` is `(is_text, from_client, content, timestamp)`.
+    """
+    flow = tflow.twebsocketflow()
+    flow.request.host = host_ip
+    flow.request.headers["host"] = pretty_host
+    flow.request.path = path
+    flow.request.timestamp_start = ts_start
+    flow.request.timestamp_end = ts_start + 0.01
+    if flow.response is not None:
+        flow.response.timestamp_start = ts_start + 0.02
+        flow.response.timestamp_end = ts_start + 0.03
+
+    ws = WebSocketData()
+    ws.timestamp_end = ws_ts_end
+    for is_text, from_client, content, ts in messages:
+        opcode = Opcode.TEXT if is_text else Opcode.BINARY
+        ws.messages.append(WebSocketMessage(opcode, from_client, content, ts))
+    flow.websocket = ws
     return flow

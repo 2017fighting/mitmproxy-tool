@@ -26,7 +26,14 @@ from mitm_inspect.overview import (
     overview_to_dict,
     query_overview,
 )
-from mitm_inspect.schema import open_db
+from mitm_inspect.schema import open_db, parse_flow_id
+from mitm_inspect.ws import (
+    DEFAULT_WS_LIMIT,
+    WsOptions,
+    format_ws_text,
+    query_ws,
+    ws_to_dict,
+)
 
 MITM_FILE_ENV = "MITM_FILE"
 
@@ -132,6 +139,42 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cache_rebuild.add_argument("file_pos", nargs="?", default=None, metavar="CAPTURE")
     p_cache_rebuild.add_argument("--json", dest="as_json", action="store_true")
 
+    # 3. ws
+    p_ws = subparsers.add_parser(
+        "ws",
+        help="Inspect WebSocket frames (collapses heartbeats and decodes text/JSON/SignalR).",
+    )
+    _add_shared_flags(p_ws, suppress_defaults=True)
+    p_ws.add_argument(
+        "ws_args",
+        nargs="+",
+        metavar="ARG",
+        help="Capture file and Flow ID (`<file> <id>`), or just `<id>` when using -f/MITM_FILE.",
+    )
+    p_ws.add_argument(
+        "--all-frames",
+        action="store_true",
+        help="Expand collapsed heartbeat frames and show every individual frame.",
+    )
+    p_ws.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_WS_LIMIT,
+        help=f"Maximum frame entries to display (default: {DEFAULT_WS_LIMIT}).",
+    )
+    p_ws.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Frame entry pagination offset (default: 0).",
+    )
+    p_ws.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON to stdout.",
+    )
+
     return parser
 
 
@@ -208,6 +251,60 @@ def _handle_overview(args: argparse.Namespace) -> int:
         print(json.dumps(overview_to_dict(report), ensure_ascii=False))
     else:
         print(format_overview_text(report, display_file=str(capture_path)))
+    return 0
+
+
+def _handle_ws(args: argparse.Namespace) -> int:
+    if args.limit < 0:
+        raise UsageError("--limit must be >= 0")
+    if args.offset < 0:
+        raise UsageError("--offset must be >= 0")
+
+    ws_args: list[str] = list(args.ws_args)
+    if len(ws_args) == 1:
+        file_pos: str | None = None
+        raw_id = ws_args[0]
+    elif len(ws_args) == 2:
+        file_pos = ws_args[0]
+        raw_id = ws_args[1]
+    else:
+        raise UsageError(
+            "Expected [<capture.mitm>] <flow_id> positional arguments for `ws`."
+        )
+
+    capture_path = resolve_capture_path(
+        file_pos,
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
+    flow_id = parse_flow_id(raw_id)
+
+    idx = ensure_index(capture_path, cache_dir=getattr(args, "cache_dir", None))
+    if idx.rebuilt:
+        ms = idx.build_ms or 0.0
+        print(
+            f"Indexed {idx.meta.total_flows} flows in {ms:.0f} ms ({idx.db_path})",
+            file=sys.stderr,
+        )
+
+    options = WsOptions(
+        all_frames=bool(args.all_frames),
+        limit=args.limit,
+        offset=args.offset,
+    )
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_ws(conn, flow_id, options)
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(ws_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_ws_text(report, display_file=str(capture_path)))
     return 0
 
 
@@ -336,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_overview(args)
         if args.command == "cache":
             return _handle_cache(args)
+        if args.command == "ws":
+            return _handle_ws(args)
         raise UsageError(f"Unknown command: {args.command}")
     except MitmInspectError as exc:
         print(f"Error: {exc}", file=sys.stderr)
