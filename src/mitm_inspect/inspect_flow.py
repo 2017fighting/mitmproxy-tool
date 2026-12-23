@@ -10,10 +10,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl
 
-from mitm_inspect.errors import FlowNotFoundError, MitmInspectError, PathResolutionError
+from mitm_inspect.auto_decode import decode_form_urlencoded, decode_multipart_bytes
+from mitm_inspect.errors import (
+    FlowNotFoundError,
+    MitmInspectError,
+    PathResolutionError,
+    UsageError,
+)
 from mitm_inspect.overview import format_bytes
 from mitm_inspect.path_drill import format_path_prefix, resolve_path
-from mitm_inspect.schema import BodyRecord, read_body
+from mitm_inspect.schema import BodyRecord, ExtractedArtifact, read_artifacts, read_body
 from mitm_inspect.skeleton import (
     BinaryPreview,
     DEFAULT_BUDGET_BYTES,
@@ -124,10 +130,10 @@ class HeaderSummary:
 
 @dataclass(frozen=True)
 class BodyView:
-    """Rendered body view (full, skeleton, binary, truncated, or empty)."""
+    """Rendered body view (full, skeleton, binary, truncated, keys, html, or empty)."""
 
     side: str
-    mode: str  # "empty" | "full" | "skeleton" | "binary" | "truncated" | "keys"
+    mode: str  # "empty" | "full" | "skeleton" | "binary" | "truncated" | "keys" | "html"
     content_type: str | None
     encoding_hint: str | None
     is_text: bool
@@ -136,6 +142,7 @@ class BodyView:
     value: Any = None
     skeleton: SkeletonResult | None = None
     binary_preview: BinaryPreview | None = None
+    html_extraction: dict[str, Any] | None = None
     hints: tuple[str, ...] = ()
     downgraded: bool = False
 
@@ -151,6 +158,9 @@ class ShowReport:
     resp_body: BodyView
     all_headers: bool
     max_bytes: int
+    extracted_artifacts: tuple[dict[str, Any], ...] = ()
+    extracted_summary_lines: tuple[str, ...] = ()
+    extra_hints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -449,7 +459,14 @@ def render_body_view(
 
     side_flag = f" --side {side}" if side != "resp" else ""
     if _is_form_content(content_type):
-        if body.size_dec <= inline_limit and body.size_dec <= max_bytes:
+        ct_lower = (content_type or "").lower()
+        parsed_fields = (
+            decode_multipart_bytes(body.data, content_type)
+            if "multipart/form-data" in ct_lower
+            else decode_form_urlencoded(text)
+        )
+        has_decoded_fields = any(f.decoded is not None for f in parsed_fields)
+        if body.size_dec <= inline_limit and body.size_dec <= max_bytes and not has_decoded_fields:
             return BodyView(
                 side=side,
                 mode="full",
@@ -475,7 +492,7 @@ def render_body_view(
             text=skel.text,
             skeleton=skel,
             hints=hints,
-            downgraded=True,
+            downgraded=(body.size_dec > inline_limit or body.size_dec > max_bytes),
         )
 
     if _is_html_content(content_type, text):
@@ -614,6 +631,158 @@ def _format_body_section(title: str, view: BodyView) -> list[str]:
     return [header, view.text]
 
 
+def _format_blob_tag_and_len(blob_data: dict[str, Any]) -> str:
+    tag_inner = str(blob_data.get("tag", "[decoded]")).strip("[]")
+    raw_b = int(blob_data.get("raw_bytes", 0))
+    return f"[{tag_inner} {raw_b}B]"
+
+
+def _format_compact_mapping(mapping: dict[str, Any], *, max_val_len: int = 56, max_total: int = 320) -> str:
+    """Format a small decoded JSON/query dict capping individual long values so tail keys stay visible."""
+    parts: list[str] = []
+    for k, v in list(mapping.items())[:12]:
+        if isinstance(v, str):
+            val_s = cap_string_value(v, max_len=max_val_len)
+        else:
+            val_s = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+            if len(val_s) > max_val_len:
+                val_s = val_s[: max_val_len - 3] + "..."
+        parts.append(f"{k}={val_s}")
+    if len(mapping) > 12:
+        parts.append(f"... (+{len(mapping) - 12} more)")
+    joined = ", ".join(parts)
+    if len(joined) > max_total:
+        return joined[: max_total - 3] + "..."
+    return "{" + joined + "}"
+
+
+def _format_blob_preview(blob_data: dict[str, Any], *, max_len: int = 240) -> str:
+    kind = blob_data.get("kind")
+    decoded = blob_data.get("decoded")
+    if kind == "jwt" and isinstance(decoded, dict):
+        hdr = decoded.get("header", {})
+        pay = decoded.get("payload", {})
+        sig_b = decoded.get("signature_bytes", blob_data.get("signature_bytes", 0))
+        alg = hdr.get("alg", "?") if isinstance(hdr, dict) else "?"
+        pay_str = (
+            _format_compact_mapping(pay, max_val_len=48, max_total=max_len)
+            if isinstance(pay, dict)
+            else json.dumps(pay, ensure_ascii=False, separators=(",", ":"))[:max_len]
+        )
+        return f"alg={alg} payload={pay_str} (sig {sig_b}B)"
+    if kind in ("json", "query") and isinstance(decoded, dict):
+        return _format_compact_mapping(decoded, max_val_len=56, max_total=max_len)
+    text = str(blob_data.get("decoded_text", ""))
+    if len(text) > max_len:
+        text = text[: max_len - 3] + "..."
+    return text
+
+
+def _summarize_artifacts_for_show(
+    artifacts: list[ExtractedArtifact],
+    *,
+    flow_id: int,
+    display_file: str,
+) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...], tuple[str, ...]]:
+    """Build concise `EXTRACTED:` lines, JSON metadata, and `--html` NEXT hints for `show`."""
+    if not artifacts:
+        return (), (), ()
+
+    parsed_rows: list[dict[str, Any]] = []
+    blob_lines: list[str] = []
+    html_sides: dict[str, dict[str, Any]] = {}
+
+    for art in artifacts:
+        try:
+            payload = json.loads(art.decoded_text)
+        except (json.JSONDecodeError, ValueError):
+            payload = art.decoded_text
+
+        parsed_rows.append(
+            {
+                "side": art.side,
+                "kind": art.kind,
+                "locator": art.locator,
+                "data": payload,
+            }
+        )
+
+        if art.kind == "decoded_blob" and isinstance(payload, dict):
+            tag_s = _format_blob_tag_and_len(payload)
+            preview = _format_blob_preview(payload, max_len=110)
+            blob_lines.append(f"  {art.side} {art.locator} {tag_s}: {preview}")
+        elif art.kind in ("html_meta", "html_form", "html_input", "js_state", "js_redirect"):
+            bucket = html_sides.setdefault(
+                art.side,
+                {
+                    "forms": [],
+                    "html_in_json": False,
+                    "inputs": 0,
+                    "hidden_inputs": 0,
+                    "js_states": [],
+                    "js_redirects": [],
+                    "skipped_templates": None,
+                },
+            )
+            if art.kind == "html_meta" and isinstance(payload, dict):
+                st = payload.get("skipped_templates")
+                if isinstance(st, dict) and st.get("count", 0) > 0:
+                    bucket["skipped_templates"] = st
+            elif art.kind == "html_form" and isinstance(payload, dict):
+                bucket["forms"].append(payload)
+                if payload.get("provenance_tag") == "[html-in-json]":
+                    bucket["html_in_json"] = True
+                inps = payload.get("inputs") or []
+                bucket["inputs"] += len(inps)
+                bucket["hidden_inputs"] += sum(1 for i in inps if i.get("is_hidden"))
+            elif art.kind == "html_input" and isinstance(payload, dict):
+                bucket["inputs"] += 1
+                if payload.get("is_hidden"):
+                    bucket["hidden_inputs"] += 1
+            elif art.kind == "js_state" and isinstance(payload, dict):
+                bucket["js_states"].append(payload)
+            elif art.kind == "js_redirect" and isinstance(payload, dict):
+                bucket["js_redirects"].append(payload)
+
+    summary_lines: list[str] = []
+    extra_hints: list[str] = []
+
+    for side, info in html_sides.items():
+        parts: list[str] = []
+        if info["forms"]:
+            parts.append(
+                f"{len(info['forms'])} form(s) ({info['hidden_inputs']} hidden inputs)"
+            )
+        if info["js_states"]:
+            names = ", ".join(str(s.get("name", "?")) for s in info["js_states"][:4])
+            if len(info["js_states"]) > 4:
+                names += f", +{len(info['js_states']) - 4} more"
+            parts.append(f"{len(info['js_states'])} JS state ({names})")
+        if info["js_redirects"]:
+            exprs = ", ".join(str(r.get("expression", "location")) for r in info["js_redirects"][:2])
+            parts.append(f"{len(info['js_redirects'])} JS redirect ({exprs})")
+        st = info["skipped_templates"]
+        if st:
+            pct = float(st.get("ratio", 0.0)) * 100.0
+            parts.append(f"skipped {st['count']} text/x-template ({pct:.1f}%)")
+        if parts:
+            label = "[html-in-json]" if info["html_in_json"] else "HTML"
+            summary_lines.append(f"  {side} {label}: " + " | ".join(parts))
+        if info["forms"] or info["js_states"] or info["js_redirects"]:
+            side_flag = f" --side {side}" if side != "resp" else ""
+            extra_hints.append(
+                f"mitm-inspect body {display_file} #{flow_id}{side_flag} --html"
+            )
+
+    # Cap decoded blob lines in `show` so budget stays compact
+    max_blob_lines = 6
+    summary_lines.extend(blob_lines[:max_blob_lines])
+    if len(blob_lines) > max_blob_lines:
+        summary_lines.append(f"  ... (+{len(blob_lines) - max_blob_lines} more decoded blobs; pass --json)")
+
+    return tuple(parsed_rows), tuple(summary_lines), tuple(extra_hints)
+
+
 def _assemble_show_text(
     flow: FlowInfo,
     req_headers: HeaderSummary,
@@ -622,6 +791,8 @@ def _assemble_show_text(
     resp_body: BodyView,
     *,
     all_headers: bool,
+    extracted_summary_lines: tuple[str, ...] = (),
+    extra_hints: tuple[str, ...] = (),
 ) -> str:
     lines = _format_show_preamble(flow, req_headers, resp_headers, all_headers=all_headers)
 
@@ -635,8 +806,13 @@ def _assemble_show_text(
         lines.append("")
         lines.extend(resp_sec)
 
+    if extracted_summary_lines:
+        lines.append("")
+        lines.append("EXTRACTED:")
+        lines.extend(extracted_summary_lines)
+
     hints: list[str] = []
-    for h in (*resp_body.hints, *req_body.hints):
+    for h in (*extra_hints, *resp_body.hints, *req_body.hints):
         if h not in hints:
             hints.append(h)
     if hints:
@@ -663,12 +839,21 @@ def query_show(
 
     req_rec = read_body(conn, flow_id, "req")
     resp_rec = read_body(conn, flow_id, "resp")
+    artifacts = read_artifacts(conn, flow_id)
+    extracted_rows, extracted_lines, extra_hints = _summarize_artifacts_for_show(
+        artifacts, flow_id=flow.id, display_file=display_file
+    )
 
     preamble_lines = _format_show_preamble(flow, req_headers, resp_headers, all_headers=all_headers)
     preamble_bytes = len("\n".join(preamble_lines).encode("utf-8"))
+    extracted_bytes = (
+        len(("\nEXTRACTED:\n" + "\n".join(extracted_lines)).encode("utf-8"))
+        if extracted_lines
+        else 0
+    )
 
-    # Reserve space for section titles + NEXT hints footer
-    overhead_reserve = preamble_bytes + 360
+    # Reserve space for section titles + EXTRACTED + NEXT hints footer
+    overhead_reserve = preamble_bytes + extracted_bytes + 360
     body_budget = max(320, max_bytes - overhead_reserve)
 
     has_req = req_rec is not None and req_rec.size_dec > 0
@@ -718,7 +903,14 @@ def query_show(
     # Tighten response (or request) skeleton once if assembled output slightly exceeded max_bytes
     if not all_headers:
         assembled = _assemble_show_text(
-            flow, req_headers, resp_headers, req_body, resp_body, all_headers=all_headers
+            flow,
+            req_headers,
+            resp_headers,
+            req_body,
+            resp_body,
+            all_headers=all_headers,
+            extracted_summary_lines=extracted_lines,
+            extra_hints=extra_hints,
         )
         excess = len(assembled.encode("utf-8")) - max_bytes
         if excess > 0 and resp_body.mode in ("skeleton", "truncated") and resp_rec is not None:
@@ -732,7 +924,14 @@ def query_show(
                 max_bytes=tighter,
             )
             assembled = _assemble_show_text(
-                flow, req_headers, resp_headers, req_body, resp_body, all_headers=all_headers
+                flow,
+                req_headers,
+                resp_headers,
+                req_body,
+                resp_body,
+                all_headers=all_headers,
+                extracted_summary_lines=extracted_lines,
+                extra_hints=extra_hints,
             )
             excess = len(assembled.encode("utf-8")) - max_bytes
         if excess > 0 and req_body.mode in ("skeleton", "truncated") and req_rec is not None:
@@ -745,6 +944,24 @@ def query_show(
                 display_file=display_file,
                 max_bytes=tighter,
             )
+            assembled = _assemble_show_text(
+                flow,
+                req_headers,
+                resp_headers,
+                req_body,
+                resp_body,
+                all_headers=all_headers,
+                extracted_summary_lines=extracted_lines,
+                extra_hints=extra_hints,
+            )
+            excess = len(assembled.encode("utf-8")) - max_bytes
+        if excess > 0 and len(extracted_lines) > 2:
+            trimmed = list(extracted_lines)
+            while len(trimmed) > 1 and excess > 0:
+                removed = trimmed.pop()
+                excess -= len(removed.encode("utf-8")) + 1
+            trimmed.append("  ... (more extracted artifacts; pass --json or --max-bytes)")
+            extracted_lines = tuple(trimmed)
 
     return ShowReport(
         flow=flow,
@@ -754,6 +971,9 @@ def query_show(
         resp_body=resp_body,
         all_headers=all_headers,
         max_bytes=max_bytes,
+        extracted_artifacts=extracted_rows,
+        extracted_summary_lines=extracted_lines,
+        extra_hints=extra_hints,
     )
 
 
@@ -766,6 +986,8 @@ def format_show_text(report: ShowReport) -> str:
         report.req_body,
         report.resp_body,
         all_headers=report.all_headers,
+        extracted_summary_lines=report.extracted_summary_lines,
+        extra_hints=report.extra_hints,
     )
 
 
@@ -787,6 +1009,8 @@ def _body_view_to_dict(view: BodyView) -> dict[str, Any]:
         out["skeleton"] = view.skeleton.structure
     elif view.mode == "binary" and view.binary_preview is not None:
         out["binary_preview"] = view.binary_preview.to_dict()
+    elif view.mode == "html" and view.html_extraction is not None:
+        out["html_extraction"] = view.html_extraction
     elif view.mode == "truncated":
         out["text"] = view.text
     return out
@@ -827,6 +1051,7 @@ def show_to_dict(report: ShowReport) -> dict[str, Any]:
         },
         "request_body": _body_view_to_dict(report.req_body),
         "response_body": _body_view_to_dict(report.resp_body),
+        "extracted_artifacts": list(report.extracted_artifacts),
     }
 
 
@@ -1012,6 +1237,225 @@ def _build_keys_view(
     return view, tuple(entries)
 
 
+def _build_html_extract_view(
+    conn: sqlite3.Connection,
+    flow: FlowInfo,
+    body: BodyRecord | None,
+    *,
+    side: str,
+    content_type: str | None,
+    display_file: str,
+    max_bytes: int,
+) -> BodyView:
+    """Build structured HTML / HTML-in-JSON view directly from persisted `extracted_artifacts`."""
+    artifacts = read_artifacts(
+        conn,
+        flow.id,
+        side=side,
+        kinds=("html_meta", "html_form", "html_input", "js_state", "js_redirect"),
+    )
+
+    meta: dict[str, Any] | None = None
+    forms: list[dict[str, Any]] = []
+    standalone_inputs: list[dict[str, Any]] = []
+    js_states: list[dict[str, Any]] = []
+    js_redirects: list[dict[str, Any]] = []
+
+    for art in artifacts:
+        try:
+            payload = json.loads(art.decoded_text)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if art.kind == "html_meta":
+            meta = payload
+        elif art.kind == "html_form":
+            forms.append(payload)
+        elif art.kind == "html_input":
+            standalone_inputs.append(payload)
+        elif art.kind == "js_state":
+            js_states.append(payload)
+        elif art.kind == "js_redirect":
+            js_redirects.append(payload)
+
+    size_dec = body.size_dec if body is not None else 0
+    extraction_dict: dict[str, Any] = {
+        "meta": meta,
+        "forms": forms,
+        "standalone_inputs": standalone_inputs,
+        "js_states": js_states,
+        "js_redirects": js_redirects,
+    }
+
+    total_hidden = sum(
+        sum(1 for i in (f.get("inputs") or []) if i.get("is_hidden")) for f in forms
+    ) + sum(1 for i in standalone_inputs if i.get("is_hidden"))
+
+    lines: list[str] = [
+        f"[HTML extract | {format_bytes(size_dec)} | forms: {len(forms)} "
+        f"(hidden inputs: {total_hidden}) | js_state: {len(js_states)} | redirects: {len(js_redirects)}]"
+    ]
+
+    if meta:
+        if meta.get("title"):
+            lines.append(f"Title: {meta['title']}")
+        st = meta.get("skipped_templates")
+        if isinstance(st, dict) and st.get("count", 0) > 0:
+            pct = float(st.get("ratio", 0.0)) * 100.0
+            lines.append(
+                f"Skipped {st['count']} <script type=\"text/x-template\"> block(s) "
+                f"({st['bytes']:,} B / {pct:.1f}%)"
+            )
+
+    if not (forms or standalone_inputs or js_states or js_redirects):
+        lines.append(f"(no HTML forms, JS state, or JS redirects extracted on {side} side)")
+    else:
+        if forms:
+            lines.append("")
+            lines.append("FORMS:")
+            for idx, form in enumerate(forms):
+                method = form.get("method", "GET")
+                action = form.get("action", "")
+                action_disp = "(self-POST)" if form.get("is_self_post") or action == "" else action
+                if len(action_disp) > 120:
+                    action_disp = action_disp[:117] + "..."
+                ident_parts = []
+                if form.get("id"):
+                    ident_parts.append(f"id={form['id']!r}")
+                if form.get("name"):
+                    ident_parts.append(f"name={form['name']!r}")
+                ident = f" ({', '.join(ident_parts)})" if ident_parts else ""
+                flags = []
+                if form.get("auto_submit"):
+                    flags.append("[auto-submit]")
+                if form.get("provenance_tag"):
+                    flags.append(str(form["provenance_tag"]))
+                flag_str = (" " + " ".join(flags)) if flags else ""
+                src_note = f" from {form['source_path']}" if form.get("source_path") else ""
+                lines.append(f"  form[{idx}]: {method} {action_disp}{ident}{flag_str}{src_note}")
+                for inp in form.get("inputs") or []:
+                    itype = inp.get("type", "text")
+                    iname = inp.get("name") or "<unnamed>"
+                    raw_b = int(inp.get("raw_bytes", 0))
+                    dec = inp.get("decoded")
+                    if isinstance(dec, dict):
+                        tag_s = _format_blob_tag_and_len(dec)
+                        prev = _format_blob_preview(dec, max_len=140)
+                        lines.append(f"    <input type={itype!r}> {iname} {tag_s}: {prev}")
+                    else:
+                        val_prev = cap_string_value(str(inp.get("value", "")), max_len=72)
+                        size_suffix = "" if val_prev.endswith("B>") else f" ({raw_b}B)"
+                        lines.append(f"    <input type={itype!r}> {iname}: {val_prev}{size_suffix}")
+
+        if standalone_inputs:
+            lines.append("")
+            lines.append("STANDALONE INPUTS:")
+            for inp in standalone_inputs[:16]:
+                itype = inp.get("type", "text")
+                iname = inp.get("name") or "<unnamed>"
+                raw_b = int(inp.get("raw_bytes", 0))
+                dec = inp.get("decoded")
+                if isinstance(dec, dict):
+                    tag_s = _format_blob_tag_and_len(dec)
+                    prev = _format_blob_preview(dec, max_len=140)
+                    lines.append(f"  <input type={itype!r}> {iname} {tag_s}: {prev}")
+                else:
+                    val_prev = cap_string_value(str(inp.get("value", "")), max_len=72)
+                    size_suffix = "" if val_prev.endswith("B>") else f" ({raw_b}B)"
+                    lines.append(f"  <input type={itype!r}> {iname}: {val_prev}{size_suffix}")
+
+        if js_redirects:
+            lines.append("")
+            lines.append("JS REDIRECTS:")
+            for redir in js_redirects:
+                expr = redir.get("expression", "location")
+                url = str(redir.get("url", ""))
+                url_disp = url if len(url) <= 140 else url[:137] + "..."
+                lines.append(f"  {expr} -> {url_disp}")
+                qparams = redir.get("query_params") or {}
+                dparams = redir.get("decoded_params") or {}
+                for qk, qv in list(qparams.items())[:8]:
+                    if qk in dparams and isinstance(dparams[qk], dict):
+                        tag_s = _format_blob_tag_and_len(dparams[qk])
+                        prev = _format_blob_preview(dparams[qk], max_len=120)
+                        lines.append(f"    query.{qk} {tag_s}: {prev}")
+                    else:
+                        qv_s = str(qv)
+                        qv_b = len(qv_s.encode("utf-8"))
+                        val_prev = cap_string_value(qv_s, max_len=72)
+                        size_suffix = "" if val_prev.endswith("B>") else f" ({qv_b}B)"
+                        lines.append(f"    query.{qk}: {val_prev}{size_suffix}")
+                for dk, dv in dparams.items():
+                    if dk not in qparams and isinstance(dv, dict):
+                        tag_s = _format_blob_tag_and_len(dv)
+                        prev = _format_blob_preview(dv, max_len=120)
+                        lines.append(f"    {dk} {tag_s}: {prev}")
+
+        if js_states:
+            lines.append("")
+            lines.append("JS STATE:")
+            for st in js_states:
+                name = st.get("name", "<state>")
+                pattern = st.get("pattern", "global_state")
+                raw_b = int(st.get("raw_bytes", 0))
+                oversized = bool(st.get("oversized"))
+                skel_txt = st.get("skeleton_text")
+                decoded_fields = st.get("decoded_fields") or {}
+
+                if oversized and skel_txt:
+                    lines.append(f"  {name} [{pattern} | {raw_b:,}B | skeleton]:")
+                    for sl in str(skel_txt).splitlines()[:18]:
+                        lines.append(f"    {sl}")
+                else:
+                    val = st.get("value")
+                    val_s = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+                    if len(val_s) > 220:
+                        val_s = val_s[:217] + "..."
+                    lines.append(f"  {name} [{pattern} | {raw_b:,}B]: {val_s}")
+
+                for fk, fblob in decoded_fields.items():
+                    if isinstance(fblob, dict):
+                        tag_s = _format_blob_tag_and_len(fblob)
+                        prev = _format_blob_preview(fblob, max_len=360)
+                        lines.append(f"    decoded {fk} {tag_s}: {prev}")
+
+    side_flag = f" --side {side}" if side != "resp" else ""
+    hints: list[str] = []
+    full_text = "\n".join(lines)
+    budget_for_body = max(200, max_bytes - 200)
+    downgraded = False
+    if len(full_text.encode("utf-8")) > budget_for_body:
+        downgraded = True
+        kept: list[str] = []
+        used = 0
+        for ln in lines:
+            ln_b = len(ln.encode("utf-8")) + 1
+            if used + ln_b > budget_for_body - 64 and kept:
+                kept.append("... (omitted to fit --max-bytes)")
+                break
+            kept.append(ln)
+            used += ln_b
+        full_text = "\n".join(kept)
+        hints.append(
+            f"mitm-inspect body {display_file} #{flow.id}{side_flag} --html --max-bytes {max_bytes * 4}"
+        )
+    hints.append(f"mitm-inspect export {display_file} #{flow.id} --side {side}")
+
+    return BodyView(
+        side=side,
+        mode="html",
+        content_type=content_type,
+        encoding_hint=body.encoding_hint if body else None,
+        is_text=True,
+        size_dec=size_dec,
+        text=full_text,
+        html_extraction=extraction_dict,
+        hints=tuple(hints),
+        downgraded=downgraded,
+    )
+
+
 def query_body(
     conn: sqlite3.Connection,
     flow_id: int,
@@ -1020,13 +1464,37 @@ def query_body(
     side: str = "resp",
     path: str | None = None,
     keys_only: bool = False,
+    html_extract: bool = False,
     raw: bool = False,
     max_bytes: int = DEFAULT_BUDGET_BYTES,
 ) -> BodyReport:
     """Query, drill, or summarize a Flow's request or response body."""
+    if html_extract and (path or keys_only or raw):
+        raise UsageError("--html cannot be combined with --path, --keys, or --raw")
+
     flow = load_flow_info(conn, flow_id)
     body = read_body(conn, flow_id, side)
     content_type = flow.req_content_type if side == "req" else flow.resp_content_type
+
+    if html_extract:
+        html_view = _build_html_extract_view(
+            conn,
+            flow,
+            body,
+            side=side,
+            content_type=content_type,
+            display_file=display_file,
+            max_bytes=max_bytes,
+        )
+        return BodyReport(
+            flow=flow,
+            side=side,
+            path=None,
+            view=html_view,
+            raw_mode=False,
+            max_bytes=max_bytes,
+            target_bytes=body.size_dec if body else 0,
+        )
 
     if body is None or body.size_dec == 0:
         if path:

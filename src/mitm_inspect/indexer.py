@@ -10,7 +10,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mitm_inspect.auto_decode import (
+    DecodedBlob,
+    decode_form_urlencoded,
+    decode_header_value,
+    decode_multipart_bytes,
+    decode_multipart_items,
+    decode_url_components,
+    decode_value,
+)
 from mitm_inspect.errors import CaptureNotFoundError, CaptureReadError
+from mitm_inspect.html_extract import extract_html
 from mitm_inspect.schema import (
     SCHEMA_VERSION,
     init_schema,
@@ -80,6 +90,14 @@ class _ExtractedWsMessage:
 
 
 @dataclass
+class _ExtractedArtifactRow:
+    side: str
+    kind: str
+    locator: str
+    decoded_text: str
+
+
+@dataclass
 class _ExtractedFlow:
     file_seq: int
     mitm_uuid: str
@@ -104,6 +122,7 @@ class _ExtractedFlow:
     bodies: list[_ExtractedBody]
     cookies: list[tuple[str, str, str, str, str]]  # (host, name, value, event_type, attrs_json)
     ws_messages: list[_ExtractedWsMessage]
+    artifacts: list[_ExtractedArtifactRow]
 
 
 def _parse_content_type(content_type: str | None) -> tuple[str, str | None]:
@@ -150,13 +169,14 @@ def _extract_body(
     decoded_content: bytes | None,
     content_type: str | None,
     content_encoding: str | None,
-) -> tuple[int, int, _ExtractedBody | None]:
+) -> tuple[int, int, _ExtractedBody | None, str | None]:
     """Safely prepare a body for zlib-compressed storage in `bodies`."""
     raw_size = len(raw_content) if raw_content else 0
     if not decoded_content:
-        return raw_size, 0, None
+        return raw_size, 0, None, None
 
     is_text, charset = _is_text_payload(content_type, decoded_content)
+    clean_text: str | None = None
     if is_text:
         # Sanitize with errors="replace" so unpaired UTF-16 surrogates never reach SQLite/JSON.
         clean_text = decoded_content.decode(charset, errors="replace")
@@ -177,6 +197,7 @@ def _extract_body(
             size_dec=dec_size,
             blob_zlib=compressed,
         ),
+        clean_text,
     )
 
 
@@ -242,7 +263,237 @@ def _extract_ws_messages(ws: Any) -> list[_ExtractedWsMessage]:
     return extracted
 
 
-def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
+_LARGE_JSON_ARTIFACT_THRESHOLD = 8192
+
+
+def _json_text_may_contain_artifacts(text: str) -> bool:
+    """Fast pre-check before parsing large JSON bodies for embedded HTML or encoded blobs."""
+    if (
+        "eyJ" in text
+        or "H4sI" in text
+        or "%7B" in text
+        or "%7b" in text
+        or "%3C" in text
+        or "%3c" in text
+        or "<form" in text
+        or "<FORM" in text
+        or "<html" in text
+        or "<HTML" in text
+    ):
+        return True
+    lower_head = text[:4096].lower()
+    return "<form" in lower_head or "<html" in lower_head or "<!doctype" in lower_head
+
+
+def _collect_json_body_artifacts(
+    side: str,
+    text: str,
+    artifacts: list[_ExtractedArtifactRow],
+    decode_memo: dict[str, DecodedBlob | None],
+) -> None:
+    stripped = text.lstrip()
+    if not stripped or stripped[0] not in "{[":
+        return
+    if len(text) > _LARGE_JSON_ARTIFACT_THRESHOLD and not _json_text_may_contain_artifacts(text):
+        return
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return
+
+    found_blobs = 0
+    found_html = 0
+
+    def _inspect_str(val: str, child_path: str) -> None:
+        nonlocal found_blobs, found_html
+        if len(val) < 16:
+            return
+        if "<" in val and ">" in val and found_html < 16:
+            head = val[:512].lower()
+            if "<form" in head or "<html" in head or "<!doctype" in head or "<input" in head or "<script" in head:
+                ext = extract_html(
+                    val,
+                    source_path=child_path,
+                    provenance_tag="[html-in-json]",
+                )
+                if ext.has_artifacts:
+                    found_html += 1
+                    for idx, form in enumerate(ext.forms):
+                        artifacts.append(
+                            _ExtractedArtifactRow(
+                                side=side,
+                                kind="html_form",
+                                locator=f"json:{child_path}#form[{idx}]",
+                                decoded_text=json.dumps(
+                                    form.to_dict(), ensure_ascii=False, separators=(",", ":")
+                                ),
+                            )
+                        )
+                    for state in ext.js_states:
+                        artifacts.append(
+                            _ExtractedArtifactRow(
+                                side=side,
+                                kind="js_state",
+                                locator=f"json:{child_path}#{state.name}",
+                                decoded_text=json.dumps(
+                                    state.to_dict(), ensure_ascii=False, separators=(",", ":")
+                                ),
+                            )
+                        )
+                    for redir in ext.js_redirects:
+                        artifacts.append(
+                            _ExtractedArtifactRow(
+                                side=side,
+                                kind="js_redirect",
+                                locator=f"json:{child_path}#{redir.expression}",
+                                decoded_text=json.dumps(
+                                    redir.to_dict(), ensure_ascii=False, separators=(",", ":")
+                                ),
+                            )
+                        )
+                    return
+
+        if found_blobs >= 32:
+            return
+        blob = decode_memo.get(val)
+        if blob is None and val not in decode_memo:
+            blob = decode_value(val, in_json=False)
+            decode_memo[val] = blob
+        if blob is not None:
+            found_blobs += 1
+            artifacts.append(
+                _ExtractedArtifactRow(
+                    side=side,
+                    kind="decoded_blob",
+                    locator=f"json:{child_path}",
+                    decoded_text=json.dumps(blob.to_dict(), ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+
+    def _walk(obj: Any, path: str, depth: int) -> None:
+        if depth > 8 or (found_blobs >= 32 and found_html >= 16):
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, str):
+                    if len(v) < 16:
+                        continue
+                    ks = str(k)
+                    seg = f'["{ks}"]' if ("." in ks or "[" in ks or " " in ks) else f".{ks}"
+                    _inspect_str(v, f"{path}{seg}")
+                elif isinstance(v, (dict, list)):
+                    ks = str(k)
+                    seg = f'["{ks}"]' if ("." in ks or "[" in ks or " " in ks) else f".{ks}"
+                    _walk(v, f"{path}{seg}", depth + 1)
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj[:50]):
+                if isinstance(item, str):
+                    if len(item) < 16:
+                        continue
+                    _inspect_str(item, f"{path}[{idx}]")
+                elif isinstance(item, (dict, list)):
+                    _walk(item, f"{path}[{idx}]", depth + 1)
+
+    _walk(parsed, "", 0)
+
+
+def _collect_html_body_artifacts(
+    side: str,
+    text: str,
+    artifacts: list[_ExtractedArtifactRow],
+    html_memo: dict[str, list[tuple[str, str, str]]],
+    script_memo: dict[str, Any],
+) -> None:
+    cached = html_memo.get(text)
+    if cached is not None:
+        for kind, locator, decoded_text in cached:
+            artifacts.append(
+                _ExtractedArtifactRow(
+                    side=side,
+                    kind=kind,
+                    locator=locator,
+                    decoded_text=decoded_text,
+                )
+            )
+        return
+
+    ext = extract_html(text, script_memo=script_memo)
+    rows: list[tuple[str, str, str]] = []
+    meta_obj = {
+        "title": ext.title,
+        "raw_bytes": ext.raw_bytes,
+        "skipped_templates": {
+            "count": ext.skipped_templates_count,
+            "bytes": ext.skipped_templates_bytes,
+            "ratio": round(ext.skipped_templates_ratio, 4),
+        },
+        "scripts": {
+            "total": ext.scripts_total,
+            "inline": ext.scripts_inline,
+            "external": ext.scripts_external,
+        },
+    }
+    rows.append(
+        (
+            "html_meta",
+            "document",
+            json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":")),
+        )
+    )
+    for idx, form in enumerate(ext.forms):
+        rows.append(
+            (
+                "html_form",
+                f"form[{idx}]",
+                json.dumps(form.to_dict(), ensure_ascii=False, separators=(",", ":")),
+            )
+        )
+    for idx, inp in enumerate(ext.standalone_inputs):
+        if inp.is_hidden or inp.decoded is not None:
+            loc = f"input.{inp.name}" if inp.name else f"input[{idx}]"
+            rows.append(
+                (
+                    "html_input",
+                    loc,
+                    json.dumps(inp.to_dict(), ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+    for state in ext.js_states:
+        rows.append(
+            (
+                "js_state",
+                state.name,
+                json.dumps(state.to_dict(), ensure_ascii=False, separators=(",", ":")),
+            )
+        )
+    for redir in ext.js_redirects:
+        rows.append(
+            (
+                "js_redirect",
+                redir.expression,
+                json.dumps(redir.to_dict(), ensure_ascii=False, separators=(",", ":")),
+            )
+        )
+
+    html_memo[text] = rows
+    for kind, locator, decoded_text in rows:
+        artifacts.append(
+            _ExtractedArtifactRow(
+                side=side,
+                kind=kind,
+                locator=locator,
+                decoded_text=decoded_text,
+            )
+        )
+
+
+def _extract_http_flow(
+    flow: Any,
+    file_seq: int,
+    decode_memo: dict[str, DecodedBlob | None],
+    html_memo: dict[str, list[tuple[str, str, str]]],
+    script_memo: dict[str, Any],
+) -> _ExtractedFlow:
     req = flow.request
     resp = flow.response
     ws = getattr(flow, "websocket", None)
@@ -298,7 +549,7 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
 
     bodies: list[_ExtractedBody] = []
     req_dec_bytes = req.get_content(strict=False)
-    _, req_size_dec, req_body = _extract_body(
+    _, req_size_dec, req_body, req_text = _extract_body(
         "req", req.raw_content, req_dec_bytes, req_ct, req_ce
     )
     if req_body is not None:
@@ -306,9 +557,10 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
 
     resp_size_raw = 0
     resp_size_dec = 0
+    resp_text: str | None = None
     if resp is not None:
         resp_dec_bytes = resp.get_content(strict=False)
-        resp_size_raw, resp_size_dec, resp_body = _extract_body(
+        resp_size_raw, resp_size_dec, resp_body, resp_text = _extract_body(
             "resp", resp.raw_content, resp_dec_bytes, resp_ct, resp_ce
         )
         if resp_body is not None:
@@ -355,6 +607,105 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
     if error_msg:
         tags.append(f"ERR:{_short_error(error_msg)}")
 
+    artifacts: list[_ExtractedArtifactRow] = []
+
+    # 1. URL path segments & query parameters auto-decoding
+    for loc, blob in decode_url_components(path, query):
+        artifacts.append(
+            _ExtractedArtifactRow(
+                side="req",
+                kind="decoded_blob",
+                locator=loc,
+                decoded_text=json.dumps(blob.to_dict(), ensure_ascii=False, separators=(",", ":")),
+            )
+        )
+
+    # 2. Headers auto-decoding (skip Cookie / Set-Cookie handled per-cookie below)
+    for side, hname, hval in headers:
+        hl = hname.lower()
+        if hl in ("cookie", "set-cookie") or len(hval) < 16:
+            continue
+        cache_key = f"{hl}:{hval}"
+        blob = decode_memo.get(cache_key)
+        if blob is None and cache_key not in decode_memo:
+            blob = decode_header_value(hname, hval)
+            decode_memo[cache_key] = blob
+        if blob is not None:
+            artifacts.append(
+                _ExtractedArtifactRow(
+                    side=side,
+                    kind="decoded_blob",
+                    locator=f"header.{hl}",
+                    decoded_text=json.dumps(blob.to_dict(), ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+
+    # 3. Cookies auto-decoding (e.g. JWT cookies like afd_azwaf_jsclearance)
+    for _, cname, cval, event_type, _ in cookies:
+        if len(cval) < 16:
+            continue
+        blob = decode_memo.get(cval)
+        if blob is None and cval not in decode_memo:
+            blob = decode_value(cval)
+            decode_memo[cval] = blob
+        if blob is not None:
+            c_side = "resp" if event_type == "set_cookie" else "req"
+            artifacts.append(
+                _ExtractedArtifactRow(
+                    side=c_side,
+                    kind="decoded_blob",
+                    locator=f"cookie.{cname}",
+                    decoded_text=json.dumps(blob.to_dict(), ensure_ascii=False, separators=(",", ":")),
+                )
+            )
+
+    # 4. Request body artifacts (form-urlencoded, multipart/form-data, JSON)
+    if "x-www-form-urlencoded" in req_mime and req_text:
+        for field in decode_form_urlencoded(req_text):
+            if field.decoded is not None:
+                artifacts.append(
+                    _ExtractedArtifactRow(
+                        side="req",
+                        kind="decoded_blob",
+                        locator=f"form.{field.name}",
+                        decoded_text=json.dumps(
+                            field.decoded.to_dict(), ensure_ascii=False, separators=(",", ":")
+                        ),
+                    )
+                )
+    elif "multipart/form-data" in req_mime and req_dec_bytes:
+        mp_fields = []
+        try:
+            mitm_mp = list(req.multipart_form.items(multi=True))
+            if mitm_mp:
+                mp_fields = decode_multipart_items(mitm_mp)
+        except Exception:
+            mp_fields = []
+        if not mp_fields:
+            mp_fields = decode_multipart_bytes(req_dec_bytes, req_ct)
+        for field in mp_fields:
+            if field.decoded is not None:
+                artifacts.append(
+                    _ExtractedArtifactRow(
+                        side="req",
+                        kind="decoded_blob",
+                        locator=f"multipart.{field.name}",
+                        decoded_text=json.dumps(
+                            field.decoded.to_dict(), ensure_ascii=False, separators=(",", ":")
+                        ),
+                    )
+                )
+    elif req_text and ("json" in req_mime or req_text.lstrip().startswith(("{", "["))):
+        _collect_json_body_artifacts("req", req_text, artifacts, decode_memo)
+
+    # 5. Response body artifacts (HTML forms / 4-pattern JS state / redirects, or JSON / HTML-in-JSON)
+    if resp_text:
+        resp_head = resp_text.lstrip()[:64].lower()
+        if "html" in resp_mime or resp_head.startswith(("<!doctype html", "<html", "<form")):
+            _collect_html_body_artifacts("resp", resp_text, artifacts, html_memo, script_memo)
+        elif "json" in resp_mime or resp_head.startswith(("{", "[")):
+            _collect_json_body_artifacts("resp", resp_text, artifacts, decode_memo)
+
     return _ExtractedFlow(
         file_seq=file_seq,
         mitm_uuid=sanitize_str(getattr(flow, "id", "")),
@@ -379,6 +730,7 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
         bodies=bodies,
         cookies=cookies,
         ws_messages=ws_messages,
+        artifacts=artifacts,
     )
 
 
@@ -442,6 +794,7 @@ def _extract_tcp_or_other_flow(flow: Any, file_seq: int, *, is_tcp: bool) -> _Ex
         bodies=[],
         cookies=[],
         ws_messages=[],
+        artifacts=[],
     )
 
 
@@ -466,12 +819,17 @@ def build_index_db(
     from mitmproxy.tcp import TCPFlow
 
     extracted: list[_ExtractedFlow] = []
+    decode_memo: dict[str, DecodedBlob | None] = {}
+    html_memo: dict[str, list[tuple[str, str, str]]] = {}
+    script_memo: dict[str, Any] = {}
     try:
         with capture_path.open("rb") as fh:
             reader = FlowReader(fh)
             for file_seq, flow in enumerate(reader.stream()):
                 if isinstance(flow, HTTPFlow):
-                    extracted.append(_extract_http_flow(flow, file_seq))
+                    extracted.append(
+                        _extract_http_flow(flow, file_seq, decode_memo, html_memo, script_memo)
+                    )
                 elif isinstance(flow, TCPFlow):
                     extracted.append(_extract_tcp_or_other_flow(flow, file_seq, is_tcp=True))
                 else:
@@ -501,6 +859,7 @@ def build_index_db(
         body_rows: list[tuple[Any, ...]] = []
         cookie_rows: list[tuple[Any, ...]] = []
         ws_rows: list[tuple[Any, ...]] = []
+        artifact_rows: list[tuple[Any, ...]] = []
 
         for flow_id, item in enumerate(extracted, start=1):
             flow_rows.append(
@@ -559,6 +918,8 @@ def build_index_db(
                         wm.payload_zlib,
                     )
                 )
+            for art in item.artifacts:
+                artifact_rows.append((flow_id, art.side, art.kind, art.locator, art.decoded_text))
 
         with conn:
             conn.execute(
@@ -611,6 +972,13 @@ def build_index_db(
                     "flow_id, frame_idx, ts, from_client, is_text, is_heartbeat, size, payload_zlib"
                     ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     ws_rows,
+                )
+            if artifact_rows:
+                conn.executemany(
+                    "INSERT INTO extracted_artifacts ("
+                    "flow_id, side, kind, locator, decoded_text"
+                    ") VALUES (?, ?, ?, ?, ?)",
+                    artifact_rows,
                 )
     finally:
         conn.close()

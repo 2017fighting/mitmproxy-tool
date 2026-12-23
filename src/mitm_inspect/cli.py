@@ -194,6 +194,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="List object keys or array indices at root or --path.",
     )
     p_body.add_argument(
+        "--html",
+        action="store_true",
+        help="Extract structured HTML forms, hidden inputs, JS state, and redirects (also works on HTML-in-JSON).",
+    )
+    p_body.add_argument(
         "--raw",
         action="store_true",
         help="Output full decoded body or drilled JSON value without Skeleton downgrade.",
@@ -460,6 +465,7 @@ def _handle_body(args: argparse.Namespace) -> int:
             side=args.side,
             path=args.drill_path,
             keys_only=bool(args.keys),
+            html_extract=bool(args.html),
             raw=bool(args.raw),
             max_bytes=int(args.max_bytes),
         )
