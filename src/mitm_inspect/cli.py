@@ -113,6 +113,71 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON to stdout.",
     )
 
+    # 1b. flows
+    p_flows = subparsers.add_parser(
+        "flows",
+        help="List and filter Flows by host, URL regex, method, status, and ID range.",
+    )
+    _add_shared_flags(p_flows, suppress_defaults=True)
+    p_flows.add_argument(
+        "file_pos",
+        nargs="?",
+        default=None,
+        metavar="CAPTURE",
+        help="Path to .mitm Capture file (or pass -f/--file or set MITM_FILE).",
+    )
+    p_flows.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        help="Include only Flows for this host (repeatable or comma-separated).",
+    )
+    p_flows.add_argument(
+        "--url-pattern",
+        dest="url_pattern",
+        default=None,
+        metavar="REGEX",
+        help="Only include Flows whose URL matches this regular expression.",
+    )
+    p_flows.add_argument(
+        "--method",
+        action="append",
+        default=[],
+        metavar="METHOD",
+        help="Only include Flows with this HTTP method (repeatable or comma-separated).",
+    )
+    p_flows.add_argument(
+        "--status",
+        action="append",
+        default=[],
+        metavar="CODE|Nxx|ERR",
+        help="Filter by status code (200), class (2xx/4xx), or ERR (repeatable or comma-separated).",
+    )
+    p_flows.add_argument(
+        "--since",
+        default=None,
+        metavar="ID",
+        help="Only include Flows with Flow ID >= ID.",
+    )
+    p_flows.add_argument(
+        "--until",
+        default=None,
+        metavar="ID",
+        help="Only include Flows with Flow ID <= ID.",
+    )
+    p_flows.add_argument(
+        "--all",
+        dest="show_all",
+        action="store_true",
+        help="Include Noise Flows (same default filtering as overview).",
+    )
+    p_flows.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output a JSON array of matching Flows to stdout.",
+    )
+
     # 2. show <file> <id>
     p_show = subparsers.add_parser(
         "show",
@@ -584,6 +649,63 @@ def _handle_overview(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_flows(args: argparse.Namespace) -> int:
+    from mitm_inspect.flows import (
+        FlowsOptions,
+        format_flows_text,
+        flows_to_list,
+        query_flows,
+    )
+
+    capture_path = resolve_capture_path(
+        getattr(args, "file_pos", None),
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
+
+    since_id = parse_flow_id(args.since) if args.since is not None else None
+    until_id = parse_flow_id(args.until) if args.until is not None else None
+
+    methods: list[str] = []
+    for raw in args.method:
+        for part in raw.split(","):
+            cleaned = part.strip().upper()
+            if cleaned:
+                methods.append(cleaned)
+
+    statuses: list[str] = []
+    for raw in args.status:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                statuses.append(cleaned)
+
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+    options = FlowsOptions(
+        hosts=_parse_host_list(args.host),
+        url_pattern=args.url_pattern,
+        methods=tuple(methods),
+        statuses=tuple(statuses),
+        since=since_id,
+        until=until_id,
+        include_noise=bool(args.show_all),
+    )
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_flows(conn, options)
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(flows_to_list(report), ensure_ascii=False))
+    else:
+        print(format_flows_text(report, display_file=str(capture_path)))
+    return 0
+
+
 def _handle_show(args: argparse.Namespace) -> int:
     from mitm_inspect.inspect_flow import format_show_text, query_show, show_to_dict
 
@@ -982,6 +1104,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "overview":
             return _handle_overview(args)
+        if args.command == "flows":
+            return _handle_flows(args)
         if args.command == "show":
             return _handle_show(args)
         if args.command == "body":
