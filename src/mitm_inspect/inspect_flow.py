@@ -1,0 +1,1381 @@
+"""Single-Flow inspection (`show`), surgical body drilling (`body`), and raw export."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl
+
+from mitm_inspect.errors import FlowNotFoundError, MitmInspectError, PathResolutionError
+from mitm_inspect.overview import format_bytes
+from mitm_inspect.path_drill import format_path_prefix, resolve_path
+from mitm_inspect.schema import BodyRecord, read_body
+from mitm_inspect.skeleton import (
+    BinaryPreview,
+    DEFAULT_BUDGET_BYTES,
+    DEFAULT_INLINE_BODY_LIMIT,
+    DISCRIMINATOR_KEYS,
+    SkeletonResult,
+    build_binary_preview,
+    build_form_skeleton,
+    build_html_skeleton,
+    build_json_skeleton,
+    cap_string_value,
+)
+
+_REQ_BOILERPLATE_EXACT = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "connection",
+        "content-length",
+        "dnt",
+        "host",
+        "keep-alive",
+        "pragma",
+        "priority",
+        "te",
+        "upgrade-insecure-requests",
+        "user-agent",
+    }
+)
+_REQ_BOILERPLATE_PREFIXES = ("sec-ch-ua", "sec-fetch-")
+
+_RESP_BOILERPLATE_EXACT = frozenset(
+    {
+        "accept-ranges",
+        "access-control-max-age",
+        "age",
+        "alt-svc",
+        "cache-control",
+        "cf-cache-status",
+        "cf-ray",
+        "connection",
+        "content-length",
+        "content-security-policy",
+        "date",
+        "etag",
+        "expires",
+        "keep-alive",
+        "last-modified",
+        "nel",
+        "pragma",
+        "referrer-policy",
+        "report-to",
+        "server",
+        "server-timing",
+        "strict-transport-security",
+        "vary",
+        "via",
+        "x-azure-ref",
+        "x-blueprint-origin",
+        "x-cache",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-powered-by",
+        "x-request-id",
+        "x-xss-protection",
+    }
+)
+_RESP_BOILERPLATE_PREFIXES = ("access-control-allow-", "access-control-expose-")
+
+
+@dataclass(frozen=True)
+class FlowInfo:
+    """Loaded metadata for a single Flow from the SQLite Index."""
+
+    id: int
+    mitm_uuid: str
+    flow_type: str
+    ts_start: float
+    ts_end: float | None
+    ts_rel_s: float
+    duration_ms: float | None
+    method: str
+    scheme: str
+    pretty_host: str
+    path: str
+    query: str
+    pretty_url: str
+    status_code: int | None
+    error_msg: str | None
+    req_content_type: str | None
+    resp_content_type: str | None
+    req_size_dec: int
+    resp_size_raw: int
+    resp_size_dec: int
+    feature_tags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class HeaderSummary:
+    """Filtered or raw headers for one side of a Flow."""
+
+    shown: tuple[tuple[str, str], ...]
+    hidden_count: int
+    total_count: int
+
+
+@dataclass(frozen=True)
+class BodyView:
+    """Rendered body view (full, skeleton, binary, truncated, or empty)."""
+
+    side: str
+    mode: str  # "empty" | "full" | "skeleton" | "binary" | "truncated" | "keys"
+    content_type: str | None
+    encoding_hint: str | None
+    is_text: bool
+    size_dec: int
+    text: str
+    value: Any = None
+    skeleton: SkeletonResult | None = None
+    binary_preview: BinaryPreview | None = None
+    hints: tuple[str, ...] = ()
+    downgraded: bool = False
+
+
+@dataclass(frozen=True)
+class ShowReport:
+    """Structured result of `mitm-inspect show`."""
+
+    flow: FlowInfo
+    req_headers: HeaderSummary
+    resp_headers: HeaderSummary
+    req_body: BodyView
+    resp_body: BodyView
+    all_headers: bool
+    max_bytes: int
+
+
+@dataclass(frozen=True)
+class BodyReport:
+    """Structured result of `mitm-inspect body`."""
+
+    flow: FlowInfo
+    side: str
+    path: str | None
+    view: BodyView
+    keys_entries: tuple[dict[str, Any], ...] | None = None
+    raw_mode: bool = False
+    max_bytes: int = DEFAULT_BUDGET_BYTES
+    target_bytes: int = 0
+
+
+def load_flow_info(conn: sqlite3.Connection, flow_id: int) -> FlowInfo:
+    """Load one Flow's metadata row or raise `FlowNotFoundError`."""
+    row = conn.execute(
+        """
+        SELECT
+            id, mitm_uuid, flow_type, ts_start, ts_end, method, scheme,
+            pretty_host, path, query, pretty_url, status_code, error_msg,
+            req_content_type, resp_content_type, req_size_dec, resp_size_raw,
+            resp_size_dec, feature_tags_json
+        FROM flows
+        WHERE id = ?
+        """,
+        (flow_id,),
+    ).fetchone()
+    if row is None:
+        total = int(conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0])
+        raise FlowNotFoundError(
+            f"Flow #{flow_id} not found (capture has {total} flows; valid range 1..{total})"
+            if total > 0
+            else f"Flow #{flow_id} not found (capture has 0 flows)"
+        )
+
+    base_row = conn.execute("SELECT MIN(ts_start) AS min_ts FROM flows").fetchone()
+    base_ts = float(base_row["min_ts"]) if base_row and base_row["min_ts"] is not None else 0.0
+    ts_start = float(row["ts_start"])
+    ts_end = float(row["ts_end"]) if row["ts_end"] is not None else None
+    duration_ms = round((ts_end - ts_start) * 1000.0, 1) if ts_end is not None else None
+    tags = tuple(json.loads(row["feature_tags_json"] or "[]"))
+
+    return FlowInfo(
+        id=int(row["id"]),
+        mitm_uuid=str(row["mitm_uuid"]),
+        flow_type=str(row["flow_type"]),
+        ts_start=ts_start,
+        ts_end=ts_end,
+        ts_rel_s=round(max(0.0, ts_start - base_ts), 3),
+        duration_ms=duration_ms,
+        method=str(row["method"]),
+        scheme=str(row["scheme"]),
+        pretty_host=str(row["pretty_host"]),
+        path=str(row["path"]),
+        query=str(row["query"]),
+        pretty_url=str(row["pretty_url"]),
+        status_code=int(row["status_code"]) if row["status_code"] is not None else None,
+        error_msg=str(row["error_msg"]) if row["error_msg"] is not None else None,
+        req_content_type=row["req_content_type"],
+        resp_content_type=row["resp_content_type"],
+        req_size_dec=int(row["req_size_dec"]),
+        resp_size_raw=int(row["resp_size_raw"]),
+        resp_size_dec=int(row["resp_size_dec"]),
+        feature_tags=tags,
+    )
+
+
+def _is_boilerplate_header(side: str, name: str) -> bool:
+    nl = name.lower()
+    if side == "req":
+        return nl in _REQ_BOILERPLATE_EXACT or nl.startswith(_REQ_BOILERPLATE_PREFIXES)
+    return nl in _RESP_BOILERPLATE_EXACT or nl.startswith(_RESP_BOILERPLATE_PREFIXES)
+
+
+def _load_headers(
+    conn: sqlite3.Connection,
+    flow_id: int,
+    side: str,
+    *,
+    all_headers: bool,
+) -> HeaderSummary:
+    rows = conn.execute(
+        "SELECT name, value FROM headers WHERE flow_id = ? AND side = ?",
+        (flow_id, side),
+    ).fetchall()
+    total_count = len(rows)
+    if all_headers:
+        return HeaderSummary(
+            shown=tuple((str(r["name"]), str(r["value"])) for r in rows),
+            hidden_count=0,
+            total_count=total_count,
+        )
+
+    shown: list[tuple[str, str]] = []
+    hidden_count = 0
+    cookie_values: list[str] = []
+
+    for r in rows:
+        name = str(r["name"])
+        value = str(r["value"])
+        if _is_boilerplate_header(side, name):
+            hidden_count += 1
+            continue
+        if side == "req" and name.lower() == "cookie":
+            cookie_values.append(value)
+            continue
+        if len(value) > 140:
+            shown.append((name, f"{value[:110]}... ({len(value.encode('utf-8'))}B; --all-headers)"))
+        else:
+            shown.append((name, value))
+
+    if cookie_values:
+        total_cookie_bytes = sum(len(v.encode("utf-8")) for v in cookie_values)
+        if len(cookie_values) <= 3 and total_cookie_bytes <= 140:
+            for cv in cookie_values:
+                shown.append(("cookie", cv))
+        else:
+            cookie_names: list[str] = []
+            for cv in cookie_values:
+                for piece in cv.split(";"):
+                    piece_s = piece.strip()
+                    if not piece_s:
+                        continue
+                    cname = piece_s.split("=", 1)[0].strip()
+                    if cname and cname not in cookie_names:
+                        cookie_names.append(cname)
+            preview = ", ".join(cookie_names[:5])
+            more = f", ... (+{len(cookie_names) - 5} more)" if len(cookie_names) > 5 else ""
+            shown.append(
+                (
+                    "cookie",
+                    f"<{len(cookie_names)} cookies, {total_cookie_bytes}B: {preview}{more}; --all-headers>",
+                )
+            )
+
+    return HeaderSummary(
+        shown=tuple(shown),
+        hidden_count=hidden_count,
+        total_count=total_count,
+    )
+
+
+def _try_parse_json(text: str, content_type: str | None) -> tuple[bool, Any]:
+    ct = (content_type or "").lower()
+    stripped = text.lstrip()
+    looks_json = ("json" in ct) or (stripped.startswith(("{", "[")))
+    if not looks_json:
+        return False, None
+    try:
+        return True, json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return False, None
+
+
+def _is_form_content(content_type: str | None) -> bool:
+    ct = (content_type or "").lower()
+    return "x-www-form-urlencoded" in ct or "multipart/form-data" in ct
+
+
+def _is_html_content(content_type: str | None, text: str) -> bool:
+    ct = (content_type or "").lower()
+    if "html" in ct:
+        return True
+    head = text.lstrip()[:64].lower()
+    return head.startswith(("<!doctype html", "<html", "<form"))
+
+
+def _suggest_json_drill_hints(
+    parsed: Any,
+    *,
+    display_file: str,
+    flow_id: int,
+    side: str,
+) -> tuple[str, ...]:
+    side_flag = f" --side {side}" if side != "resp" else ""
+    hints: list[str] = []
+
+    # Find a salient list or large nested key to suggest a concrete runnable drill path
+    sample_path: str | None = None
+    if isinstance(parsed, dict):
+        # Prefer drilling inside `.data.<list_key>[0]` when present
+        data_val = parsed.get("data")
+        if isinstance(data_val, dict):
+            for k, v in data_val.items():
+                if isinstance(v, list) and len(v) > 0:
+                    sample_path = f".data.{k}[0]"
+                    break
+            if sample_path is None:
+                for k, v in data_val.items():
+                    if isinstance(v, dict) and len(v) > 0:
+                        sample_path = f".data.{k}"
+                        break
+        if sample_path is None:
+            for k, v in parsed.items():
+                if isinstance(v, list) and len(v) > 0:
+                    sample_path = f".{k}[0]"
+                    break
+                if isinstance(v, dict) and len(v) > 0:
+                    sample_path = f".{k}"
+                    break
+    elif isinstance(parsed, list) and len(parsed) > 0:
+        sample_path = "[0]"
+
+    if sample_path:
+        hints.append(f"mitm-inspect body {display_file} #{flow_id}{side_flag} --path '{sample_path}'")
+    hints.append(f"mitm-inspect body {display_file} #{flow_id}{side_flag} --keys")
+    hints.append(f"mitm-inspect export {display_file} #{flow_id} --side {side}")
+    return tuple(hints)
+
+
+def render_body_view(
+    body: BodyRecord | None,
+    *,
+    side: str,
+    content_type: str | None,
+    flow_id: int,
+    display_file: str,
+    inline_limit: int = DEFAULT_INLINE_BODY_LIMIT,
+    max_bytes: int = DEFAULT_BUDGET_BYTES,
+) -> BodyView:
+    """Render one Flow body according to size budget, JSON/Form/HTML Skeleton, or Binary preview."""
+    if body is None or body.size_dec == 0:
+        return BodyView(
+            side=side,
+            mode="empty",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint if body else None,
+            is_text=True,
+            size_dec=0,
+            text="(empty)",
+        )
+
+    if not body.is_text:
+        preview = build_binary_preview(body.data, content_type=content_type)
+        hint = f"mitm-inspect export {display_file} #{flow_id} --side {side}"
+        return BodyView(
+            side=side,
+            mode="binary",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=False,
+            size_dec=body.size_dec,
+            text=preview.to_text(),
+            binary_preview=preview,
+            hints=(hint,),
+        )
+
+    text = body.text()
+    is_json, parsed = _try_parse_json(text, content_type)
+    if is_json:
+        if body.size_dec <= inline_limit:
+            pretty = json.dumps(parsed, indent=2, ensure_ascii=False)
+            if len(pretty.encode("utf-8")) <= max_bytes:
+                return BodyView(
+                    side=side,
+                    mode="full",
+                    content_type=content_type,
+                    encoding_hint=body.encoding_hint,
+                    is_text=True,
+                    size_dec=body.size_dec,
+                    text=pretty,
+                    value=parsed,
+                )
+            compact = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+            if len(compact.encode("utf-8")) <= max_bytes:
+                return BodyView(
+                    side=side,
+                    mode="full",
+                    content_type=content_type,
+                    encoding_hint=body.encoding_hint,
+                    is_text=True,
+                    size_dec=body.size_dec,
+                    text=compact,
+                    value=parsed,
+                )
+
+        skel = build_json_skeleton(parsed, max_bytes=max(200, max_bytes))
+        hints = _suggest_json_drill_hints(
+            parsed, display_file=display_file, flow_id=flow_id, side=side
+        )
+        return BodyView(
+            side=side,
+            mode="skeleton",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=True,
+            size_dec=body.size_dec,
+            text=skel.text,
+            skeleton=skel,
+            hints=hints,
+            downgraded=True,
+        )
+
+    side_flag = f" --side {side}" if side != "resp" else ""
+    if _is_form_content(content_type):
+        if body.size_dec <= inline_limit and body.size_dec <= max_bytes:
+            return BodyView(
+                side=side,
+                mode="full",
+                content_type=content_type,
+                encoding_hint=body.encoding_hint,
+                is_text=True,
+                size_dec=body.size_dec,
+                text=text,
+                value=text,
+            )
+        skel = build_form_skeleton(text, content_type, max_bytes=max(200, max_bytes))
+        hints = (
+            f"mitm-inspect body {display_file} #{flow_id}{side_flag} --raw",
+            f"mitm-inspect export {display_file} #{flow_id} --side {side}",
+        )
+        return BodyView(
+            side=side,
+            mode="skeleton",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=True,
+            size_dec=body.size_dec,
+            text=skel.text,
+            skeleton=skel,
+            hints=hints,
+            downgraded=True,
+        )
+
+    if _is_html_content(content_type, text):
+        if body.size_dec <= inline_limit and body.size_dec <= max_bytes:
+            return BodyView(
+                side=side,
+                mode="full",
+                content_type=content_type,
+                encoding_hint=body.encoding_hint,
+                is_text=True,
+                size_dec=body.size_dec,
+                text=text,
+                value=text,
+            )
+        skel = build_html_skeleton(text, max_bytes=max(200, max_bytes))
+        hints = (
+            f"mitm-inspect body {display_file} #{flow_id}{side_flag} --raw",
+            f"mitm-inspect export {display_file} #{flow_id} --side {side}",
+        )
+        return BodyView(
+            side=side,
+            mode="skeleton",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=True,
+            size_dec=body.size_dec,
+            text=skel.text,
+            skeleton=skel,
+            hints=hints,
+            downgraded=True,
+        )
+
+    # Generic text payload
+    if body.size_dec <= inline_limit and body.size_dec <= max_bytes:
+        return BodyView(
+            side=side,
+            mode="full",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=True,
+            size_dec=body.size_dec,
+            text=text,
+            value=text,
+        )
+
+    cap_target = max(120, max_bytes - 40)
+    snippet = text.encode("utf-8")[:cap_target].decode("utf-8", errors="ignore")
+    hints = (
+        f"mitm-inspect body {display_file} #{flow_id}{side_flag} --max-bytes {min(body.size_dec, max_bytes * 4)}",
+        f"mitm-inspect export {display_file} #{flow_id} --side {side}",
+    )
+    return BodyView(
+        side=side,
+        mode="truncated",
+        content_type=content_type,
+        encoding_hint=body.encoding_hint,
+        is_text=True,
+        size_dec=body.size_dec,
+        text=f"{snippet}\n... (truncated: showing {len(snippet.encode('utf-8')):,} of {body.size_dec:,} B)",
+        hints=hints,
+        downgraded=True,
+    )
+
+
+def _format_show_preamble(
+    flow: FlowInfo,
+    req_headers: HeaderSummary,
+    resp_headers: HeaderSummary,
+    *,
+    all_headers: bool,
+) -> list[str]:
+    lines: list[str] = []
+    if flow.flow_type == "tcp":
+        status_str = "TCP"
+    elif flow.error_msg and flow.status_code is None:
+        status_str = f"ERR ({flow.error_msg})"
+    elif flow.status_code is not None:
+        status_str = str(flow.status_code)
+    else:
+        status_str = "IN-FLIGHT"
+
+    dur_str = f"{flow.duration_ms:.0f}ms" if flow.duration_ms is not None else "-"
+    tags_str = f"  [{' '.join(flow.feature_tags)}]" if flow.feature_tags else ""
+    url_display = flow.pretty_url
+    if len(url_display) > 160 and not all_headers:
+        url_display = url_display[:157] + "..."
+    lines.append(
+        f"Flow #{flow.id} | +{flow.ts_rel_s:.1f}s | {flow.method} {url_display} -> {status_str} ({dur_str}){tags_str}"
+    )
+    if flow.error_msg and flow.status_code is not None:
+        lines.append(f"Error: {flow.error_msg}")
+
+    size_line = f"Sizes: req {format_bytes(flow.req_size_dec)} -> resp {format_bytes(flow.resp_size_dec)}"
+    if flow.resp_size_raw and flow.resp_size_raw != flow.resp_size_dec:
+        size_line += f" (wire {format_bytes(flow.resp_size_raw)})"
+    lines.append(size_line)
+
+    if flow.query:
+        q_pairs = parse_qsl(flow.query, keep_blank_values=True)
+        if q_pairs:
+            q_parts = [f"{k}={cap_string_value(v, max_len=48)}" for k, v in q_pairs[:8]]
+            if len(q_pairs) > 8:
+                q_parts.append(f"... (+{len(q_pairs) - 8} more)")
+            lines.append("Query: " + ", ".join(q_parts))
+
+    if req_headers.total_count > 0:
+        hidden_note = (
+            f" ({req_headers.hidden_count} boilerplate hidden; --all-headers)"
+            if req_headers.hidden_count > 0
+            else ""
+        )
+        lines.append(f"REQ HEADERS{hidden_note}:")
+        for k, v in req_headers.shown:
+            lines.append(f"  {k}: {v}")
+
+    if resp_headers.total_count > 0:
+        hidden_note = (
+            f" ({resp_headers.hidden_count} boilerplate hidden; --all-headers)"
+            if resp_headers.hidden_count > 0
+            else ""
+        )
+        lines.append(f"RESP HEADERS{hidden_note}:")
+        for k, v in resp_headers.shown:
+            lines.append(f"  {k}: {v}")
+
+    return lines
+
+
+def _format_body_section(title: str, view: BodyView) -> list[str]:
+    if view.mode == "empty":
+        return []
+    enc = f", {view.encoding_hint}" if view.encoding_hint else ""
+    ct = view.content_type or ("text" if view.is_text else "binary")
+    mode_tag = f" [{view.mode}]" if view.mode != "full" else ""
+    header = f"{title} ({format_bytes(view.size_dec)}, {ct}{enc}){mode_tag}:"
+    return [header, view.text]
+
+
+def _assemble_show_text(
+    flow: FlowInfo,
+    req_headers: HeaderSummary,
+    resp_headers: HeaderSummary,
+    req_body: BodyView,
+    resp_body: BodyView,
+    *,
+    all_headers: bool,
+) -> str:
+    lines = _format_show_preamble(flow, req_headers, resp_headers, all_headers=all_headers)
+
+    req_sec = _format_body_section("REQ BODY", req_body)
+    if req_sec:
+        lines.append("")
+        lines.extend(req_sec)
+
+    resp_sec = _format_body_section("RESP BODY", resp_body)
+    if resp_sec:
+        lines.append("")
+        lines.extend(resp_sec)
+
+    hints: list[str] = []
+    for h in (*resp_body.hints, *req_body.hints):
+        if h not in hints:
+            hints.append(h)
+    if hints:
+        lines.append("")
+        lines.append("NEXT:")
+        for h in hints[:4]:
+            lines.append(f"  {h}")
+
+    return "\n".join(lines)
+
+
+def query_show(
+    conn: sqlite3.Connection,
+    flow_id: int,
+    *,
+    display_file: str,
+    all_headers: bool = False,
+    max_bytes: int = DEFAULT_BUDGET_BYTES,
+) -> ShowReport:
+    """Query a single Flow and render budget-enforced headers & bodies."""
+    flow = load_flow_info(conn, flow_id)
+    req_headers = _load_headers(conn, flow_id, "req", all_headers=all_headers)
+    resp_headers = _load_headers(conn, flow_id, "resp", all_headers=all_headers)
+
+    req_rec = read_body(conn, flow_id, "req")
+    resp_rec = read_body(conn, flow_id, "resp")
+
+    preamble_lines = _format_show_preamble(flow, req_headers, resp_headers, all_headers=all_headers)
+    preamble_bytes = len("\n".join(preamble_lines).encode("utf-8"))
+
+    # Reserve space for section titles + NEXT hints footer
+    overhead_reserve = preamble_bytes + 360
+    body_budget = max(320, max_bytes - overhead_reserve)
+
+    has_req = req_rec is not None and req_rec.size_dec > 0
+    has_resp = resp_rec is not None and resp_rec.size_dec > 0
+
+    if has_req and has_resp:
+        if req_rec is not None and req_rec.size_dec <= DEFAULT_INLINE_BODY_LIMIT:
+            req_budget = min(req_rec.size_dec + 256, max(256, body_budget // 2))
+        else:
+            req_budget = max(256, int(body_budget * 0.35))
+        req_body = render_body_view(
+            req_rec,
+            side="req",
+            content_type=flow.req_content_type,
+            flow_id=flow.id,
+            display_file=display_file,
+            max_bytes=req_budget,
+        )
+        req_used = len(req_body.text.encode("utf-8"))
+        resp_budget = max(256, body_budget - req_used)
+        resp_body = render_body_view(
+            resp_rec,
+            side="resp",
+            content_type=flow.resp_content_type,
+            flow_id=flow.id,
+            display_file=display_file,
+            max_bytes=resp_budget,
+        )
+    else:
+        req_body = render_body_view(
+            req_rec,
+            side="req",
+            content_type=flow.req_content_type,
+            flow_id=flow.id,
+            display_file=display_file,
+            max_bytes=body_budget,
+        )
+        resp_body = render_body_view(
+            resp_rec,
+            side="resp",
+            content_type=flow.resp_content_type,
+            flow_id=flow.id,
+            display_file=display_file,
+            max_bytes=body_budget,
+        )
+
+    # Tighten response (or request) skeleton once if assembled output slightly exceeded max_bytes
+    if not all_headers:
+        assembled = _assemble_show_text(
+            flow, req_headers, resp_headers, req_body, resp_body, all_headers=all_headers
+        )
+        excess = len(assembled.encode("utf-8")) - max_bytes
+        if excess > 0 and resp_body.mode in ("skeleton", "truncated") and resp_rec is not None:
+            tighter = max(180, len(resp_body.text.encode("utf-8")) - excess - 32)
+            resp_body = render_body_view(
+                resp_rec,
+                side="resp",
+                content_type=flow.resp_content_type,
+                flow_id=flow.id,
+                display_file=display_file,
+                max_bytes=tighter,
+            )
+            assembled = _assemble_show_text(
+                flow, req_headers, resp_headers, req_body, resp_body, all_headers=all_headers
+            )
+            excess = len(assembled.encode("utf-8")) - max_bytes
+        if excess > 0 and req_body.mode in ("skeleton", "truncated") and req_rec is not None:
+            tighter = max(180, len(req_body.text.encode("utf-8")) - excess - 32)
+            req_body = render_body_view(
+                req_rec,
+                side="req",
+                content_type=flow.req_content_type,
+                flow_id=flow.id,
+                display_file=display_file,
+                max_bytes=tighter,
+            )
+
+    return ShowReport(
+        flow=flow,
+        req_headers=req_headers,
+        resp_headers=resp_headers,
+        req_body=req_body,
+        resp_body=resp_body,
+        all_headers=all_headers,
+        max_bytes=max_bytes,
+    )
+
+
+def format_show_text(report: ShowReport) -> str:
+    """Format `ShowReport` as compact LLM-friendly plain text."""
+    return _assemble_show_text(
+        report.flow,
+        report.req_headers,
+        report.resp_headers,
+        report.req_body,
+        report.resp_body,
+        all_headers=report.all_headers,
+    )
+
+
+def _body_view_to_dict(view: BodyView) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "side": view.side,
+        "mode": view.mode,
+        "content_type": view.content_type,
+        "encoding_hint": view.encoding_hint,
+        "is_text": view.is_text,
+        "size_dec": view.size_dec,
+        "downgraded": view.downgraded,
+        "hints": list(view.hints),
+    }
+    if view.mode == "full":
+        out["value"] = view.value
+    elif view.mode == "skeleton" and view.skeleton is not None:
+        out["skeleton_text"] = view.skeleton.text
+        out["skeleton"] = view.skeleton.structure
+    elif view.mode == "binary" and view.binary_preview is not None:
+        out["binary_preview"] = view.binary_preview.to_dict()
+    elif view.mode == "truncated":
+        out["text"] = view.text
+    return out
+
+
+def show_to_dict(report: ShowReport) -> dict[str, Any]:
+    """Serialize `ShowReport` into a JSON-ready dictionary."""
+    f = report.flow
+    return {
+        "flow": {
+            "id": f.id,
+            "mitm_uuid": f.mitm_uuid,
+            "flow_type": f.flow_type,
+            "ts_rel_s": f.ts_rel_s,
+            "duration_ms": f.duration_ms,
+            "method": f.method,
+            "scheme": f.scheme,
+            "host": f.pretty_host,
+            "path": f.path,
+            "query": f.query,
+            "url": f.pretty_url,
+            "status_code": f.status_code,
+            "error_msg": f.error_msg,
+            "req_size_dec": f.req_size_dec,
+            "resp_size_raw": f.resp_size_raw,
+            "resp_size_dec": f.resp_size_dec,
+            "feature_tags": list(f.feature_tags),
+        },
+        "request_headers": {
+            "headers": [[k, v] for k, v in report.req_headers.shown],
+            "hidden_count": report.req_headers.hidden_count,
+            "total_count": report.req_headers.total_count,
+        },
+        "response_headers": {
+            "headers": [[k, v] for k, v in report.resp_headers.shown],
+            "hidden_count": report.resp_headers.hidden_count,
+            "total_count": report.resp_headers.total_count,
+        },
+        "request_body": _body_view_to_dict(report.req_body),
+        "response_body": _body_view_to_dict(report.resp_body),
+    }
+
+
+# --- `mitm-inspect body` ---
+
+
+def _find_item_discriminator(item: Any) -> tuple[str, str] | None:
+    if not isinstance(item, dict):
+        return None
+    lower_map = {str(k).lower(): str(k) for k in item.keys()}
+    for dkey in DISCRIMINATOR_KEYS:
+        orig = lower_map.get(dkey.lower())
+        if orig is not None:
+            val = item.get(orig)
+            if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                sv = str(val).strip()
+                if sv and len(sv) <= 48:
+                    return orig, sv
+    return None
+
+
+def _summarize_json_type(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "bool"
+    if isinstance(val, int):
+        return "int"
+    if isinstance(val, float):
+        return "float"
+    if isinstance(val, str):
+        return f"str ({len(val.encode('utf-8'))}B)"
+    if isinstance(val, list):
+        return f"list[{len(val)}]"
+    if isinstance(val, dict):
+        return f"dict({len(val)} keys)"
+    return type(val).__name__
+
+
+def _suggest_subtree_hints(
+    target: Any,
+    *,
+    display_file: str,
+    flow_id: int,
+    side: str,
+    path: str | None,
+    target_bytes: int,
+    max_bytes: int,
+) -> tuple[str, ...]:
+    side_flag = f" --side {side}" if side != "resp" else ""
+    prefix = format_path_prefix(path)
+    hints: list[str] = []
+
+    if isinstance(target, list) and len(target) > 0:
+        end = min(3, len(target))
+        hints.append(
+            f"mitm-inspect body {display_file} #{flow_id}{side_flag} --path '{prefix}[0:{end}]'"
+        )
+        hints.append(
+            f"mitm-inspect body {display_file} #{flow_id}{side_flag}"
+            + (f" --path '{prefix}'" if prefix else "")
+            + " --keys"
+        )
+    elif isinstance(target, dict) and target:
+        # Suggest drilling into the largest list or dict child
+        best_key: str | None = None
+        best_child: Any = None
+        best_score = -1
+        for k, v in target.items():
+            if isinstance(v, list) and len(v) > 0:
+                score = len(json.dumps(v, ensure_ascii=False, separators=(",", ":")))
+                if score > best_score:
+                    best_score = score
+                    best_key = str(k)
+                    best_child = v
+            elif isinstance(v, dict) and v:
+                score = len(json.dumps(v, ensure_ascii=False, separators=(",", ":")))
+                if score > best_score:
+                    best_score = score
+                    best_key = str(k)
+                    best_child = v
+        if best_key is not None:
+            key_seg = (
+                f'["{best_key}"]'
+                if any(c in best_key for c in (".", "[", " "))
+                else f".{best_key}"
+            )
+            if isinstance(best_child, list):
+                end = min(3, len(best_child))
+                hints.append(
+                    f"mitm-inspect body {display_file} #{flow_id}{side_flag} --path '{prefix}{key_seg}[0:{end}]'"
+                )
+            else:
+                hints.append(
+                    f"mitm-inspect body {display_file} #{flow_id}{side_flag} --path '{prefix}{key_seg}'"
+                )
+        hints.append(
+            f"mitm-inspect body {display_file} #{flow_id}{side_flag}"
+            + (f" --path '{prefix}'" if prefix else "")
+            + " --keys"
+        )
+
+    bigger = min(max(max_bytes * 4, target_bytes + 512), 65536)
+    path_flag = f" --path '{prefix}'" if prefix else ""
+    hints.append(
+        f"mitm-inspect body {display_file} #{flow_id}{side_flag}{path_flag} --max-bytes {bigger}"
+    )
+    hints.append(f"mitm-inspect body {display_file} #{flow_id}{side_flag}{path_flag} --raw")
+    return tuple(hints)
+
+
+def _build_keys_view(
+    target: Any,
+    *,
+    side: str,
+    content_type: str | None,
+    encoding_hint: str | None,
+    size_dec: int,
+    max_bytes: int,
+) -> tuple[BodyView, tuple[dict[str, Any], ...]]:
+    entries: list[dict[str, Any]] = []
+    lines: list[str] = []
+
+    if isinstance(target, dict):
+        lines.append(f"Object ({len(target)} keys):")
+        for k, v in target.items():
+            v_bytes = len(json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            t_str = _summarize_json_type(v)
+            entry: dict[str, Any] = {"key": str(k), "type": t_str, "size_bytes": v_bytes}
+            entries.append(entry)
+            lines.append(f"  {k}: {t_str} ({format_bytes(v_bytes)})")
+    elif isinstance(target, list):
+        lines.append(f"Array ({len(target)} items):")
+        for idx, item in enumerate(target):
+            v_bytes = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            t_str = _summarize_json_type(item)
+            disc = _find_item_discriminator(item)
+            entry = {"index": idx, "type": t_str, "size_bytes": v_bytes}
+            disc_str = ""
+            if disc is not None:
+                entry["discriminator"] = {disc[0]: disc[1]}
+                disc_str = f" {disc[0]}={disc[1]}"
+            entries.append(entry)
+            lines.append(f"  [{idx}]: {t_str}{disc_str} ({format_bytes(v_bytes)})")
+    else:
+        t_str = _summarize_json_type(target)
+        val_s = cap_string_value(str(target), max_len=80) if isinstance(target, str) else json.dumps(target)
+        entries.append({"type": t_str, "value": target})
+        lines.append(f"Scalar ({t_str}): {val_s}")
+
+    rendered = "\n".join(lines)
+    if len(rendered.encode("utf-8")) > max_bytes and len(lines) > 4:
+        # Preserve head + tail lines when listing hundreds of keys/items
+        head = [lines[0]]
+        tail = [lines[-1]]
+        marker = "  ... (omitted to fit --max-bytes)"
+        lo, hi = 1, len(lines) - 2
+        while lo <= hi:
+            cand = "\n".join(head + [lines[lo], marker] + tail)
+            if len(cand.encode("utf-8")) <= max_bytes:
+                head.append(lines[lo])
+                lo += 1
+            else:
+                break
+            if lo <= hi:
+                cand = "\n".join(head + [marker, lines[hi]] + tail)
+                if len(cand.encode("utf-8")) <= max_bytes:
+                    tail.insert(0, lines[hi])
+                    hi -= 1
+                else:
+                    break
+        rendered = "\n".join(head + [marker] + tail)
+
+    view = BodyView(
+        side=side,
+        mode="keys",
+        content_type=content_type,
+        encoding_hint=encoding_hint,
+        is_text=True,
+        size_dec=size_dec,
+        text=rendered,
+    )
+    return view, tuple(entries)
+
+
+def query_body(
+    conn: sqlite3.Connection,
+    flow_id: int,
+    *,
+    display_file: str,
+    side: str = "resp",
+    path: str | None = None,
+    keys_only: bool = False,
+    raw: bool = False,
+    max_bytes: int = DEFAULT_BUDGET_BYTES,
+) -> BodyReport:
+    """Query, drill, or summarize a Flow's request or response body."""
+    flow = load_flow_info(conn, flow_id)
+    body = read_body(conn, flow_id, side)
+    content_type = flow.req_content_type if side == "req" else flow.resp_content_type
+
+    if body is None or body.size_dec == 0:
+        if path:
+            raise PathResolutionError(f"Flow #{flow_id} has no {side} body to drill with --path {path!r}")
+        if keys_only:
+            raise PathResolutionError(f"Flow #{flow_id} has no {side} body for --keys")
+        empty_view = BodyView(
+            side=side,
+            mode="empty",
+            content_type=content_type,
+            encoding_hint=None,
+            is_text=True,
+            size_dec=0,
+            text="(empty)",
+        )
+        return BodyReport(
+            flow=flow,
+            side=side,
+            path=path,
+            view=empty_view,
+            raw_mode=raw,
+            max_bytes=max_bytes,
+            target_bytes=0,
+        )
+
+    # Binary body: NEVER emit raw binary to stdout (always 64B hex + ASCII preview + export hint)
+    if not body.is_text:
+        if path:
+            raise PathResolutionError(
+                f"Cannot apply --path {path!r} to binary {side} body ({content_type or 'binary'}); "
+                f"use `mitm-inspect export {display_file} #{flow_id} --side {side}`"
+            )
+        if keys_only:
+            raise PathResolutionError(
+                f"Cannot apply --keys to binary {side} body ({content_type or 'binary'})"
+            )
+        preview = build_binary_preview(body.data, content_type=content_type)
+        hint = f"mitm-inspect export {display_file} #{flow_id} --side {side}"
+        bin_view = BodyView(
+            side=side,
+            mode="binary",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=False,
+            size_dec=body.size_dec,
+            text=preview.to_text(),
+            binary_preview=preview,
+            hints=(hint,),
+        )
+        return BodyReport(
+            flow=flow,
+            side=side,
+            path=None,
+            view=bin_view,
+            raw_mode=False,
+            max_bytes=max_bytes,
+            target_bytes=body.size_dec,
+        )
+
+    text = body.text()
+    is_json, parsed = _try_parse_json(text, content_type)
+
+    if (path or keys_only) and not is_json:
+        flag = f"--path {path!r}" if path else "--keys"
+        raise PathResolutionError(
+            f"Cannot apply {flag} to non-JSON {side} body ({content_type or 'text'}); "
+            f"use `mitm-inspect body {display_file} #{flow_id} --side {side} --raw` or `export`"
+        )
+
+    if is_json:
+        target = resolve_path(parsed, path) if path else parsed
+        target_compact = json.dumps(target, ensure_ascii=False, separators=(",", ":"))
+        target_bytes = len(target_compact.encode("utf-8"))
+
+        if keys_only:
+            kview, kentries = _build_keys_view(
+                target,
+                side=side,
+                content_type=content_type,
+                encoding_hint=body.encoding_hint,
+                size_dec=body.size_dec,
+                max_bytes=max_bytes,
+            )
+            return BodyReport(
+                flow=flow,
+                side=side,
+                path=path,
+                view=kview,
+                keys_entries=kentries,
+                raw_mode=False,
+                max_bytes=max_bytes,
+                target_bytes=target_bytes,
+            )
+
+        if raw:
+            raw_text = json.dumps(target, indent=2, ensure_ascii=False) if path else text
+            raw_view = BodyView(
+                side=side,
+                mode="full",
+                content_type=content_type,
+                encoding_hint=body.encoding_hint,
+                is_text=True,
+                size_dec=body.size_dec,
+                text=raw_text,
+                value=target,
+            )
+            return BodyReport(
+                flow=flow,
+                side=side,
+                path=path,
+                view=raw_view,
+                raw_mode=True,
+                max_bytes=max_bytes,
+                target_bytes=target_bytes,
+            )
+
+        # Budget-safe JSON rendering: pretty if fits, compact if fits, else recursive Skeleton downgrade!
+        pretty = json.dumps(target, indent=2, ensure_ascii=False)
+        if len(pretty.encode("utf-8")) <= max_bytes:
+            full_view = BodyView(
+                side=side,
+                mode="full",
+                content_type=content_type,
+                encoding_hint=body.encoding_hint,
+                is_text=True,
+                size_dec=body.size_dec,
+                text=pretty,
+                value=target,
+            )
+            return BodyReport(
+                flow=flow,
+                side=side,
+                path=path,
+                view=full_view,
+                raw_mode=False,
+                max_bytes=max_bytes,
+                target_bytes=target_bytes,
+            )
+
+        if target_bytes <= max_bytes:
+            compact_view = BodyView(
+                side=side,
+                mode="full",
+                content_type=content_type,
+                encoding_hint=body.encoding_hint,
+                is_text=True,
+                size_dec=body.size_dec,
+                text=target_compact,
+                value=target,
+            )
+            return BodyReport(
+                flow=flow,
+                side=side,
+                path=path,
+                view=compact_view,
+                raw_mode=False,
+                max_bytes=max_bytes,
+                target_bytes=target_bytes,
+            )
+
+        # Recursive Skeleton downgrade when subtree exceeds max_bytes
+        hints = _suggest_subtree_hints(
+            target,
+            display_file=display_file,
+            flow_id=flow_id,
+            side=side,
+            path=path,
+            target_bytes=target_bytes,
+            max_bytes=max_bytes,
+        )
+        chrome_reserve = 140 + sum(len(h.encode("utf-8")) + 3 for h in hints)
+        skel_budget = max(200, max_bytes - chrome_reserve)
+        skel = build_json_skeleton(target, max_bytes=skel_budget)
+        downgraded_view = BodyView(
+            side=side,
+            mode="skeleton",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=True,
+            size_dec=body.size_dec,
+            text=skel.text,
+            skeleton=skel,
+            hints=hints,
+            downgraded=True,
+        )
+        return BodyReport(
+            flow=flow,
+            side=side,
+            path=path,
+            view=downgraded_view,
+            raw_mode=False,
+            max_bytes=max_bytes,
+            target_bytes=target_bytes,
+        )
+
+    # Non-JSON text body
+    if raw:
+        raw_view = BodyView(
+            side=side,
+            mode="full",
+            content_type=content_type,
+            encoding_hint=body.encoding_hint,
+            is_text=True,
+            size_dec=body.size_dec,
+            text=text,
+            value=text,
+        )
+        return BodyReport(
+            flow=flow,
+            side=side,
+            path=None,
+            view=raw_view,
+            raw_mode=True,
+            max_bytes=max_bytes,
+            target_bytes=body.size_dec,
+        )
+
+    non_json_view = render_body_view(
+        body,
+        side=side,
+        content_type=content_type,
+        flow_id=flow_id,
+        display_file=display_file,
+        inline_limit=max_bytes,
+        max_bytes=max(200, max_bytes - 220),
+    )
+    return BodyReport(
+        flow=flow,
+        side=side,
+        path=None,
+        view=non_json_view,
+        raw_mode=False,
+        max_bytes=max_bytes,
+        target_bytes=body.size_dec,
+    )
+
+
+def format_body_text(report: BodyReport) -> str:
+    """Render `BodyReport` as plain text (or pure raw content when `--raw` is active)."""
+    if report.raw_mode:
+        return report.view.text
+
+    side_label = report.side.upper()
+    path_label = f" {report.path}" if report.path else ""
+    mode_label = f" [{report.view.mode}]" if report.view.mode != "full" else ""
+    size_label = format_bytes(report.target_bytes or report.view.size_dec)
+    header = f"Flow #{report.flow.id} {side_label}{path_label} ({size_label}){mode_label}"
+
+    parts = [header, report.view.text]
+    if report.view.downgraded:
+        parts.append(
+            f"\nDowngraded to Skeleton ({format_bytes(report.target_bytes)} > budget {format_bytes(report.max_bytes)})."
+        )
+    if report.view.hints:
+        hint_lines = ["NEXT:"] + [f"  {h}" for h in report.view.hints]
+        parts.append("\n".join(hint_lines))
+    return "\n".join(parts)
+
+
+def body_to_dict(report: BodyReport) -> dict[str, Any]:
+    """Serialize `BodyReport` into a JSON-ready dictionary."""
+    out = _body_view_to_dict(report.view)
+    out["flow_id"] = report.flow.id
+    out["path"] = report.path
+    out["target_bytes"] = report.target_bytes
+    if report.keys_entries is not None:
+        out["keys"] = list(report.keys_entries)
+    return out
+
+
+# --- `mitm-inspect export` ---
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    """Result of exporting a Flow's decoded raw body to disk."""
+
+    flow_id: int
+    side: str
+    path: Path
+    size_bytes: int
+    content_type: str | None
+    is_text: bool
+
+
+def _infer_export_suffix(content_type: str | None, is_text: bool) -> str:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    mapping = {
+        "application/json": ".json",
+        "text/json": ".json",
+        "text/html": ".html",
+        "application/xhtml+xml": ".html",
+        "application/javascript": ".js",
+        "text/javascript": ".js",
+        "text/css": ".css",
+        "application/xml": ".xml",
+        "text/xml": ".xml",
+        "application/x-www-form-urlencoded": ".txt",
+        "text/plain": ".txt",
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+        "image/avif": ".avif",
+        "image/gif": ".gif",
+        "image/svg+xml": ".svg",
+        "application/pdf": ".pdf",
+    }
+    if ct in mapping:
+        return mapping[ct]
+    if "json" in ct:
+        return ".json"
+    if "html" in ct:
+        return ".html"
+    return ".txt" if is_text else ".bin"
+
+
+def export_body(
+    conn: sqlite3.Connection,
+    flow_id: int,
+    *,
+    side: str = "resp",
+    output_path: Path | str | None = None,
+) -> ExportResult:
+    """Write a Flow's decoded raw body to `output_path` or a generated temp file."""
+    flow = load_flow_info(conn, flow_id)
+    body = read_body(conn, flow_id, side)
+    if body is None or body.size_dec == 0:
+        raise MitmInspectError(f"Flow #{flow_id} has no {side} body to export.")
+
+    content_type = flow.req_content_type if side == "req" else flow.resp_content_type
+    if output_path is not None:
+        dest = Path(output_path).expanduser()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body.data)
+    else:
+        suffix = _infer_export_suffix(content_type, body.is_text)
+        with tempfile.NamedTemporaryFile(
+            prefix=f"mitm-inspect-flow{flow_id}-{side}-",
+            suffix=suffix,
+            delete=False,
+        ) as fh:
+            fh.write(body.data)
+            dest = Path(fh.name)
+
+    return ExportResult(
+        flow_id=flow_id,
+        side=side,
+        path=dest,
+        size_bytes=len(body.data),
+        content_type=content_type,
+        is_text=body.is_text,
+    )

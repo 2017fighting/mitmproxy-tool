@@ -18,6 +18,15 @@ from mitm_inspect.cache import (
     resolve_cache_dir,
 )
 from mitm_inspect.errors import MitmInspectError, UsageError
+from mitm_inspect.inspect_flow import (
+    body_to_dict,
+    export_body,
+    format_body_text,
+    format_show_text,
+    query_body,
+    query_show,
+    show_to_dict,
+)
 from mitm_inspect.overview import (
     DEFAULT_TIMELINE_LIMIT,
     OverviewOptions,
@@ -26,7 +35,8 @@ from mitm_inspect.overview import (
     overview_to_dict,
     query_overview,
 )
-from mitm_inspect.schema import open_db
+from mitm_inspect.schema import open_db, parse_flow_id
+from mitm_inspect.skeleton import DEFAULT_BUDGET_BYTES
 
 MITM_FILE_ENV = "MITM_FILE"
 
@@ -104,7 +114,136 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON to stdout.",
     )
 
-    # 2. cache <list|clear|rebuild>
+    # 2. show <file> <id>
+    p_show = subparsers.add_parser(
+        "show",
+        help="Inspect a single Flow with budget-safe headers and Skeleton bodies.",
+    )
+    _add_shared_flags(p_show, suppress_defaults=True)
+    p_show.add_argument(
+        "pos1",
+        metavar="CAPTURE_OR_ID",
+        help="Capture file path (when followed by ID), or Flow ID (154 / #154) when using -f or MITM_FILE.",
+    )
+    p_show.add_argument(
+        "pos2",
+        nargs="?",
+        default=None,
+        metavar="ID",
+        help="Flow ID (e.g. 154 or #154).",
+    )
+    p_show.add_argument(
+        "--all-headers",
+        action="store_true",
+        help="Show all request and response headers without boilerplate filtering.",
+    )
+    p_show.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_BUDGET_BYTES,
+        help=f"Maximum byte budget for show output (default: {DEFAULT_BUDGET_BYTES}).",
+    )
+    p_show.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON to stdout.",
+    )
+
+    # 3. body <file> <id>
+    p_body = subparsers.add_parser(
+        "body",
+        help="Inspect, drill (--path), list keys (--keys), or dump (--raw) a Flow body.",
+    )
+    _add_shared_flags(p_body, suppress_defaults=True)
+    p_body.add_argument(
+        "pos1",
+        metavar="CAPTURE_OR_ID",
+        help="Capture file path (when followed by ID), or Flow ID when using -f or MITM_FILE.",
+    )
+    p_body.add_argument(
+        "pos2",
+        nargs="?",
+        default=None,
+        metavar="ID",
+        help="Flow ID (e.g. 154 or #154).",
+    )
+    p_body.add_argument(
+        "--side",
+        choices=("req", "resp"),
+        default="resp",
+        help="Which body to inspect: req or resp (default: resp).",
+    )
+    p_body.add_argument(
+        "--path",
+        dest="drill_path",
+        default=None,
+        metavar="EXPR",
+        help="JSON dot/bracket/slice path (e.g. .data.ancillaries[0], [0:3]).",
+    )
+    p_body.add_argument(
+        "--keys",
+        action="store_true",
+        help="List object keys or array indices at root or --path.",
+    )
+    p_body.add_argument(
+        "--raw",
+        action="store_true",
+        help="Output full decoded body or drilled JSON value without Skeleton downgrade.",
+    )
+    p_body.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_BUDGET_BYTES,
+        help=f"Maximum byte budget before Skeleton downgrade (default: {DEFAULT_BUDGET_BYTES}).",
+    )
+    p_body.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON to stdout.",
+    )
+
+    # 4. export <file> <id>
+    p_export = subparsers.add_parser(
+        "export",
+        help="Write a Flow's decoded raw body to disk (-o <path> or auto temp file).",
+    )
+    _add_shared_flags(p_export, suppress_defaults=True)
+    p_export.add_argument(
+        "pos1",
+        metavar="CAPTURE_OR_ID",
+        help="Capture file path (when followed by ID), or Flow ID when using -f or MITM_FILE.",
+    )
+    p_export.add_argument(
+        "pos2",
+        nargs="?",
+        default=None,
+        metavar="ID",
+        help="Flow ID (e.g. 154 or #154).",
+    )
+    p_export.add_argument(
+        "--side",
+        choices=("req", "resp"),
+        default="resp",
+        help="Which body to export: req or resp (default: resp).",
+    )
+    p_export.add_argument(
+        "-o",
+        "--output",
+        dest="output_path",
+        default=None,
+        metavar="PATH",
+        help="Destination file path (default: auto-generated temp file).",
+    )
+    p_export.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON metadata to stdout.",
+    )
+
+    # 5. cache <list|clear|rebuild>
     p_cache = subparsers.add_parser(
         "cache",
         help="Manage cached SQLite Indexes (list, clear, rebuild).",
@@ -159,6 +298,39 @@ def resolve_capture_path(
     return Path(chosen).expanduser()
 
 
+def resolve_capture_and_flow_id(args: argparse.Namespace) -> tuple[Path, int]:
+    """Resolve `(capture_path, flow_id)` from `<file> <id>` or `<id>` + `-f`/`MITM_FILE`."""
+    pos1: str = args.pos1
+    pos2: str | None = args.pos2
+    if pos2 is not None:
+        file_pos: str | None = pos1
+        raw_id = pos2
+    else:
+        file_pos = None
+        raw_id = pos1
+
+    capture_path = resolve_capture_path(
+        file_pos,
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
+    flow_id = parse_flow_id(raw_id)
+    return capture_path, flow_id
+
+
+def _ensure_index_with_notice(capture_path: Path, cache_dir: str | None):
+    idx = ensure_index(capture_path, cache_dir=cache_dir)
+    if idx.rebuilt:
+        ms = idx.build_ms or 0.0
+        print(
+            f"Indexed {idx.meta.total_flows} flows in {ms:.0f} ms ({idx.db_path})",
+            file=sys.stderr,
+        )
+    return idx
+
+
 def _parse_host_list(values: list[str]) -> tuple[str, ...]:
     out: list[str] = []
     for raw in values:
@@ -183,13 +355,7 @@ def _handle_overview(args: argparse.Namespace) -> int:
     )
     assert capture_path is not None
 
-    idx = ensure_index(capture_path, cache_dir=getattr(args, "cache_dir", None))
-    if idx.rebuilt:
-        ms = idx.build_ms or 0.0
-        print(
-            f"Indexed {idx.meta.total_flows} flows in {ms:.0f} ms ({idx.db_path})",
-            file=sys.stderr,
-        )
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
 
     options = OverviewOptions(
         hosts=_parse_host_list(args.host),
@@ -208,6 +374,93 @@ def _handle_overview(args: argparse.Namespace) -> int:
         print(json.dumps(overview_to_dict(report), ensure_ascii=False))
     else:
         print(format_overview_text(report, display_file=str(capture_path)))
+    return 0
+
+
+def _handle_show(args: argparse.Namespace) -> int:
+    if args.max_bytes < 128:
+        raise UsageError("--max-bytes must be >= 128")
+    capture_path, flow_id = resolve_capture_and_flow_id(args)
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_show(
+            conn,
+            flow_id,
+            display_file=str(capture_path),
+            all_headers=bool(args.all_headers),
+            max_bytes=int(args.max_bytes),
+        )
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(show_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_show_text(report))
+    return 0
+
+
+def _handle_body(args: argparse.Namespace) -> int:
+    if args.max_bytes < 128:
+        raise UsageError("--max-bytes must be >= 128")
+    capture_path, flow_id = resolve_capture_and_flow_id(args)
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_body(
+            conn,
+            flow_id,
+            display_file=str(capture_path),
+            side=args.side,
+            path=args.drill_path,
+            keys_only=bool(args.keys),
+            raw=bool(args.raw),
+            max_bytes=int(args.max_bytes),
+        )
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(body_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_body_text(report))
+    return 0
+
+
+def _handle_export(args: argparse.Namespace) -> int:
+    capture_path, flow_id = resolve_capture_and_flow_id(args)
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        result = export_body(
+            conn,
+            flow_id,
+            side=args.side,
+            output_path=args.output_path,
+        )
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "flow_id": result.flow_id,
+                    "side": result.side,
+                    "path": str(result.path),
+                    "size_bytes": result.size_bytes,
+                    "content_type": result.content_type,
+                    "is_text": result.is_text,
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(str(result.path))
     return 0
 
 
@@ -334,6 +587,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "overview":
             return _handle_overview(args)
+        if args.command == "show":
+            return _handle_show(args)
+        if args.command == "body":
+            return _handle_body(args)
+        if args.command == "export":
+            return _handle_export(args)
         if args.command == "cache":
             return _handle_cache(args)
         raise UsageError(f"Unknown command: {args.command}")
