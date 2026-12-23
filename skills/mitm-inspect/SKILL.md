@@ -97,10 +97,34 @@ mitm-inspect search <file.mitm> <pattern> --host api.example.com
 - Use `ws --all-frames` only when you need to expand collapsed heartbeat runs, and `search --all` only when searching inside **Noise** (such as static JS bundles).
 - **Done when:** you have exact sample payloads and wire formats for every request and parser you need to implement.
 
+### 6. Verify a reproduced client and export fixtures (`diff`, `export`)
+
+```bash
+# Compare same-capture Flows (normalizes dynamic values; highlights semantic changes)
+mitm-inspect diff <file.mitm> <#id-a> <#id-b> --json
+
+# Compare a reimplemented client Capture against the original Capture
+mitm-inspect diff <cap-a.mitm> <#id-a> <cap-b.mitm> <#id-b> \
+  --ignore-values sessionId --ignore-values transactionId --mask
+
+# Single-flow export
+mitm-inspect export <file.mitm> <#id> --side req -o request.json
+
+# Bulk fixture export: bodies + manifest.json (Flow ID, timestamp offset, method, URL,
+# status, content-type, encoding tag, decoded/raw sizes, extracted artifact summaries)
+mitm-inspect export <file.mitm> --flows 155,156,157,182 --side both --out-dir fixtures/ --json
+mitm-inspect export <file.mitm> --host api.example.com --signal --out-dir fixtures/
+mitm-inspect export <file.mitm> --url-pattern '/api/payment/' --side resp --out-dir fixtures/
+```
+
+- `diff` reports every section separately: **headers**, **cookies**, **query**, and **body**. JSON and form bodies are compared structurally (missing/extra keys, type changes such as `int`→`str`, array length changes, key-order changes), and it flags **encoding-assumption mismatches** such as padded vs unpadded Base64url that decode to the same payload.
+- For same-capture diffs (`diff <CAPTURE> <ID_A> <ID_B>`), dynamic values (session/token/ID/timestamp-like fields and long opaque tokens) are classified as dynamic differences; `SEMANTIC CHANGES` highlights status/error changes, non-dynamic value changes, and form fields. Use `--ignore-values FIELD` (repeatable; bare field name, `body.<path>`, `query.<name>`, `cookies.<name>`, `headers.<name>`) to suppress value diffs, and `--mask` bare to auto-mask dynamic fields or `--mask FIELD` for explicit fields. Field deletion/addition is still reported.
+- Bulk `export` names files `000155_req.json` / `000155_resp.json` (`.bin` for non-text) and writes `manifest.json`; decoded bodies over `--max-bytes` (default `1000000`) are skipped and recorded in the manifest instead of written unless you raise the cap. `--flows` accepts comma lists or ranges (`155-157`), `--signal` excludes **Noise**, and single-flow `export <CAPTURE> <ID>` keeps working.
+
 ## Hard Context-Protection Rules
 
 - **Use `mitm-inspect` instead of writing ad-hoc `.mitm` parsers.** Never write throwaway Python scripts importing `mitmproxy.io.FlowReader` to inspect a **Capture**; `mitm-inspect` already resolves TUN-mode `pretty_host`, decompresses bodies, handles broken encodings, extracts HTML/3DS state, and queries the cached **Index**.
-- **Check the Skeleton before touching raw payloads.** Never run `body --raw` on a large or unfamiliar payload; start with `show`, then narrow with `body --keys` or `body --path <expr>`. If you genuinely need the full decoded payload on disk for an external tool, write it to a file with `mitm-inspect export <file.mitm> <#id> -o <path>`.
+- **Check the Skeleton before touching raw payloads.** Never run `body --raw` on a large or unfamiliar payload; start with `show`, then narrow with `body --keys` or `body --path <expr>`. If you genuinely need full decoded payloads on disk for an external tool, write a single Flow with `mitm-inspect export <file.mitm> <#id> -o <path>` or a fixture set with `mitm-inspect export <file.mitm> --flows ... --side both --out-dir <dir>`.
 - **Honor encoding Provenance tags when writing client code.** `mitm-inspect` auto-decodes values for readability and labels them with tags such as `[b64→json]`, `[b64url→json]`, `[b64url+gzip→query]`, `[url→json]`, `[jwt]`, `[multipart→json]`, and `[html-in-json]`. Always re-apply the exact wire encoding (including unpadded Base64url or form-encoding where tagged) in your reproduced client requests.
 - **Use `--json` for programmatic parsing.** Every query subcommand supports `--json` on `stdout`. `stdout` carries data only; `stderr` carries cold **Index** build notices and errors.
 
@@ -108,5 +132,7 @@ mitm-inspect search <file.mitm> <pattern> --host api.example.com
 
 - **Stateless file addressing:** positional `<file.mitm>`, `-f/--file <file.mitm>`, or `MITM_FILE` env var.
 - **Flow filtering:** `mitm-inspect flows <file.mitm> [--host H] [--url-pattern REGEX] [--method M] [--status 200|2xx|4xx|ERR] [--since ID] [--until ID] [--all] [--json]` lists matching Flows with the same default Noise filtering as `overview`.
+- **Fixture export:** single `mitm-inspect export <file.mitm> <#id> --side req|resp -o <path> --json`; bulk `mitm-inspect export <file.mitm> --flows IDS|--url-pattern REGEX|--host H|--signal --side req|resp|both --out-dir DIR [--max-bytes N] [--json]` writes numbered body files plus `manifest.json` (budget-safe skip over the cap).
+- **Request-wire diff:** `mitm-inspect diff <file.mitm> <#id-a> <#id-b>` or `mitm-inspect diff <cap-a.mitm> <#id-a> <cap-b.mitm> <#id-b> [--ignore-values FIELD ...] [--mask [FIELD] ...] [--json]`; reports headers/cookies/query/body structurally with encoding-mismatch detection and same-capture dynamic-value normalization.
 - **Cache management:** `mitm-inspect cache <list|clear|rebuild> [file.mitm]` (`cache list <file.mitm>` shows only that Capture's Index; omit it to list all; override cache directory with `--cache-dir` or `MITM_ANALYZER_CACHE_DIR`).
 - **Full flags:** run `mitm-inspect <command> --help` instead of guessing options.
