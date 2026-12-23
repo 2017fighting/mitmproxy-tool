@@ -2398,10 +2398,11 @@ def _collect_all_field_candidates(
             return
         out.append(_FieldCandidate(kind=kind, locator=locator, value=value, source=source))
 
-    # 2. Query parameters.
-    for qname, qval in parse_qsl(meta.query, keep_blank_values=False):
-        qchannel = "ws.upgrade.query" if meta.flow_type == "ws" else "req.query"
-        _append("query", qname, qval, f"#{flow_id} {qchannel} {qname}")
+    # 2. Query parameters (request-side wire only).
+    if side == "req":
+        for qname, qval in parse_qsl(meta.query, keep_blank_values=False):
+            qchannel = "ws.upgrade.query" if meta.flow_type == "ws" else "req.query"
+            _append("query", qname, qval, f"#{flow_id} {qchannel} {qname}")
 
     # 3. Named cookies on the requested side.
     cookie_event = "set_cookie" if side == "resp" else "sent"
@@ -2722,3 +2723,123 @@ def trace_all_fields_to_dict(report: TraceAllFieldsReport) -> dict[str, Any]:
         "omitted_elements": report.omitted_elements,
         "hints": list(report.hints),
     }
+
+def _json_utf8_bytes(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _bounded_value_bytes(value: str, limit_bytes: int) -> str:
+    raw = value.encode("utf-8")
+    if len(raw) <= limit_bytes:
+        return value
+    if limit_bytes <= 0:
+        return ""
+    if limit_bytes <= 3:
+        return raw[:limit_bytes].decode("utf-8", errors="ignore")
+    return raw[: limit_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+def _truncated_json_payload(
+    report: TraceAllFieldsReport,
+    items: list[dict[str, Any]],
+    omitted_extra: int,
+    drop_keys: tuple[str, ...],
+    hints: list[str],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "flow_id": report.flow_id,
+        "side": report.side,
+        "max_bytes": report.max_bytes,
+        "max_depth": report.max_depth,
+        "items": items,
+        "omitted_by_budget": report.omitted_by_budget + omitted_extra,
+        "omitted_by_depth": report.omitted_by_depth,
+        "omitted_elements": report.omitted_elements,
+        "hints": hints,
+        "truncated": True,
+    }
+    for key in drop_keys:
+        payload.pop(key, None)
+    return payload
+
+
+def format_trace_all_fields_json(report: TraceAllFieldsReport) -> str:
+    """Serialize batch provenance as compact JSON within the --max-bytes budget.
+
+    When the full payload exceeds the budget, leaf values are truncated first,
+    then oversized items are omitted and counted in `omitted_by_budget`; the
+    result carries `truncated: true` and an actionable budget hint.
+    """
+    # Leave one byte for the CLI's trailing newline so stdout stays within --max-bytes.
+    budget = max(0, report.max_bytes - 1)
+    full = trace_all_fields_to_dict(report)
+    full_text = json.dumps(full, ensure_ascii=False, separators=(",", ":"))
+    if len(full_text.encode("utf-8")) <= budget:
+        return full_text
+
+    drop_order = ("omitted_elements", "omitted_by_depth", "max_depth", "max_bytes")
+    hints = ["raise --max-bytes"]
+    chosen_drop: tuple[str, ...] | None = None
+    for count in range(len(drop_order) + 1):
+        candidate_drop = tuple(drop_order[:count])
+        probe = _truncated_json_payload(report, [], 0, candidate_drop, hints)
+        if _json_utf8_bytes(probe) <= budget:
+            chosen_drop = candidate_drop
+            break
+    if chosen_drop is None:
+        hints = ["--max-bytes"]
+        chosen_drop = tuple(drop_order)
+
+    included: list[dict[str, Any]] = []
+    dropped = 0
+
+    def _payload(items: list[dict[str, Any]]) -> dict[str, Any]:
+        return _truncated_json_payload(report, items, dropped, chosen_drop, hints)
+
+    for raw_item in full.get("items", []):
+        if not isinstance(raw_item, dict):
+            dropped += 1
+            continue
+        item = dict(raw_item)
+        if _json_utf8_bytes(_payload(included + [item])) <= budget:
+            included.append(item)
+            continue
+
+        value_text = str(item.get("value", ""))
+        item_trunc = dict(item)
+        item_trunc["value"] = ""
+        item_trunc["value_truncated"] = True
+        if _json_utf8_bytes(_payload(included + [item_trunc])) > budget:
+            dropped += 1
+            continue
+
+        raw_len = len(value_text.encode("utf-8"))
+        lo, hi = 0, raw_len
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            item_trunc["value"] = _bounded_value_bytes(value_text, mid)
+            if _json_utf8_bytes(_payload(included + [item_trunc])) <= budget:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        item_trunc["value"] = _bounded_value_bytes(value_text, best)
+        included.append(dict(item_trunc))
+
+    final_payload = _payload(included)
+    while _json_utf8_bytes(final_payload) > budget and included:
+        included.pop()
+        dropped += 1
+        final_payload = _payload(included)
+
+    if _json_utf8_bytes(final_payload) > budget:
+        final_payload = {
+            "flow_id": report.flow_id,
+            "side": report.side,
+            "items": [],
+            "omitted_by_budget": report.omitted_by_budget + dropped,
+            "hints": ["--max-bytes"],
+            "truncated": True,
+        }
+    return json.dumps(final_payload, ensure_ascii=False, separators=(",", ":"))

@@ -318,3 +318,48 @@ def test_body_schema_rejects_non_json_and_conflicting_modes(
         assert code != 0
         assert out == ""
         assert "cannot be combined" in err
+
+
+def test_body_schema_counts_all_variants_beyond_64_element_sample_window(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    items = []
+    for idx in range(100):
+        if idx == 71:
+            items.append({"kind": "rare", "rareField": idx})
+        else:
+            items.append({"kind": "common", "value": idx})
+    cap = write_capture(
+        tmp_path / "long_array.mitm",
+        [
+            make_http_flow(
+                path="/api/long",
+                resp_headers={"content-type": "application/json"},
+                resp_content=json.dumps({"items": items}).encode("utf-8"),
+            )
+        ],
+    )
+
+    code, out, err = _run_cli(
+        ["body", str(cap), "1", "--schema", "--cache-dir", str(cache_dir), "--json"],
+        capsys,
+    )
+    assert code == 0, err
+    data = json.loads(out)
+    arr = data["schema"]["properties"]["items"]
+    assert arr["length"] == {"min": 100, "max": 100}
+    variants = arr["variants"]
+    assert sum(v["count"] for v in variants) == 100
+    by_kind = {v["discriminator"]["value"]: v for v in variants}
+    assert set(by_kind) == {"common", "rare"}
+    assert by_kind["common"]["count"] == 99
+    assert by_kind["rare"]["count"] == 1
+    assert "rareField" in by_kind["rare"]["schema"]["properties"]
+
+    code, text, _ = _run_cli(
+        ["body", str(cap), "1", "--schema", "--cache-dir", str(cache_dir)], capsys
+    )
+    assert code == 0
+    assert "kind=rare" in text
+    assert "×99" in text and "×1" in text

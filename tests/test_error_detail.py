@@ -224,3 +224,57 @@ def test_overview_json_exposes_derivable_error_category_per_timeline_entry(
     assert by_id[4]["error_category"] == "dns"
     assert by_id[5]["error_category"] == "unknown"
     assert by_id[6]["error_category"] is None
+
+
+def test_http_error_status_flows_do_not_emit_transport_error_detail_or_category(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cap = write_capture(
+        tmp_path / "http_errors.mitm",
+        [
+            make_http_flow(
+                method="GET",
+                pretty_host="api.example.test",
+                path="/missing",
+                status_code=404,
+                resp_headers={"content-type": "application/json"},
+                resp_content=b'{"error":"not found"}',
+                ts_start=10.0,
+            ),
+            make_http_flow(
+                method="GET",
+                pretty_host="api.example.test",
+                path="/broken",
+                status_code=503,
+                resp_headers={"content-type": "application/json"},
+                resp_content=b'{"error":"unavailable"}',
+                ts_start=11.0,
+            ),
+        ],
+    )
+
+    for flow_id, status in ((1, 404), (2, 503)):
+        code, text, err = _run_cli(
+            ["show", str(cap), str(flow_id), "--cache-dir", str(cache_dir)], capsys
+        )
+        assert code == 0, err
+        assert "ERROR DETAIL" not in text
+        assert "Category:" not in text
+
+        code, out_json, _ = _run_cli(
+            ["show", str(cap), str(flow_id), "--cache-dir", str(cache_dir), "--json"], capsys
+        )
+        assert code == 0
+        data = json.loads(out_json)
+        assert data["flow"]["status_code"] == status
+        assert data["flow"]["error_msg"] is None
+        assert data["flow"]["error_category"] is None
+        assert data["error_detail"] is None
+
+    code, out_overview, err_overview = _run_cli(
+        ["overview", str(cap), "--cache-dir", str(cache_dir), "--json"], capsys
+    )
+    assert code == 0, err_overview
+    timeline = json.loads(out_overview)["timeline"]
+    assert {e["id"]: e["error_category"] for e in timeline} == {1: None, 2: None}

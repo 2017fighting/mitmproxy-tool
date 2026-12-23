@@ -136,6 +136,13 @@ def _is_failure(row: _FlowRow) -> bool:
     return False
 
 
+def _row_error_category(row: _FlowRow) -> str | None:
+    """Return an error category only for transport ERR Flows, not HTTP 4xx/5xx."""
+    if row.error_msg is None:
+        return None
+    return row.error_category if row.error_category is not None else "unknown"
+
+
 def _single_entry(
     row: _FlowRow,
     base_ts: float,
@@ -166,11 +173,7 @@ def _single_entry(
         flow_ids=(row.id,),
         collapsed_kind=None,
         duplicate_of=duplicate_of,
-        error_category=(
-            row.error_category
-            if row.error_category is not None
-            else ("unknown" if _is_failure(row) else None)
-        ),
+        error_category=_row_error_category(row),
     )
 
 
@@ -195,9 +198,9 @@ def _collapse_group(
 
     error_category = next(
         (
-            (r.error_category if r.error_category is not None else "unknown")
+            _row_error_category(r)
             for r in rows
-            if _is_failure(r)
+            if r.error_msg is not None
         ),
         None,
     )
@@ -311,11 +314,7 @@ def _collapse_redirect_chain(hops: list[_FlowRow], base_ts: float) -> TimelineEn
         flow_ids=tuple(h.id for h in hops),
         collapsed_kind="redirect",
         status_chain=tuple(h.status_code for h in hops),
-        error_category=(
-            terminal.error_category
-            if terminal.error_category is not None
-            else ("unknown" if _is_failure(terminal) else None)
-        ),
+        error_category=_row_error_category(terminal),
     )
 
 

@@ -370,18 +370,30 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_shared_flags(p_diff, suppress_defaults=True)
     p_diff.add_argument(
         "pos1",
+        nargs="?",
+        default=None,
         metavar="CAPTURE_OR_ID_A",
-        help="Capture path (3-arg same-capture form) or Capture A path (4-arg form).",
+        help=(
+            "Capture path (3-arg same-capture), Capture A path (4-arg cross-capture), "
+            "or Flow ID A when -f/MITM_FILE supplies the capture (2-arg form)."
+        ),
     )
     p_diff.add_argument(
         "pos2",
+        nargs="?",
+        default=None,
         metavar="ID_OR_CAPTURE_B",
-        help="Flow ID A (same-capture form) or Flow ID A (4-arg form).",
+        help=(
+            "Flow ID A (3/4-arg forms) or Flow ID B when -f/MITM_FILE supplies "
+            "the capture (2-arg form)."
+        ),
     )
     p_diff.add_argument(
         "pos3",
-        metavar="ID_OR_ID_B",
-        help="Flow ID B (same-capture form) or Capture B path (4-arg form).",
+        nargs="?",
+        default=None,
+        metavar="ID_OR_CAPTURE_B",
+        help="Flow ID B (3-arg same-capture) or Capture B path (4-arg cross-capture).",
     )
     p_diff.add_argument(
         "pos4",
@@ -1020,22 +1032,39 @@ def _handle_diff(args: argparse.Namespace) -> int:
         query_diff,
     )
 
-    if args.pos4 is not None:
-        capture_a = Path(args.pos1).expanduser()
-        id_a = parse_flow_id(args.pos2)
-        capture_b = Path(args.pos3).expanduser()
-        id_b = parse_flow_id(args.pos4)
-    else:
+    raw_pos = [p for p in (args.pos1, args.pos2, args.pos3, args.pos4) if p is not None]
+    if len(raw_pos) == 4:
+        capture_a = Path(raw_pos[0]).expanduser()
+        id_a = parse_flow_id(raw_pos[1])
+        capture_b = Path(raw_pos[2]).expanduser()
+        id_b = parse_flow_id(raw_pos[3])
+    elif len(raw_pos) == 3:
         capture_a = resolve_capture_path(
-            args.pos1,
+            raw_pos[0],
             getattr(args, "file_flag", None),
             allow_env=True,
             required=True,
         )
         assert capture_a is not None
         capture_b = capture_a
-        id_a = parse_flow_id(args.pos2)
-        id_b = parse_flow_id(args.pos3)
+        id_a = parse_flow_id(raw_pos[1])
+        id_b = parse_flow_id(raw_pos[2])
+    elif len(raw_pos) == 2:
+        capture_a = resolve_capture_path(
+            None,
+            getattr(args, "file_flag", None),
+            allow_env=True,
+            required=True,
+        )
+        assert capture_a is not None
+        capture_b = capture_a
+        id_a = parse_flow_id(raw_pos[0])
+        id_b = parse_flow_id(raw_pos[1])
+    else:
+        raise UsageError(
+            "diff requires <ID_A> <ID_B> with -f/MITM_FILE, "
+            "<CAPTURE> <ID_A> <ID_B>, or <CAPTURE_A> <ID_A> <CAPTURE_B> <ID_B>."
+        )
 
     same_capture = capture_a.resolve() == capture_b.resolve()
     idx_a = _ensure_index_with_notice(capture_a, getattr(args, "cache_dir", None))
@@ -1380,9 +1409,9 @@ def _handle_trace(args: argparse.Namespace) -> int:
     if args.all_fields:
         from mitm_inspect.trace import (
             AllFieldsOptions,
+            format_trace_all_fields_json,
             format_trace_all_fields_text,
             query_trace_all_fields,
-            trace_all_fields_to_dict,
         )
 
         if args.max_bytes < 128:
@@ -1403,7 +1432,7 @@ def _handle_trace(args: argparse.Namespace) -> int:
         finally:
             conn.close()
         if args.as_json:
-            print(json.dumps(trace_all_fields_to_dict(batch_report), ensure_ascii=False))
+            print(format_trace_all_fields_json(batch_report))
         else:
             print(format_trace_all_fields_text(batch_report, display_file=str(capture_path)))
         return 0

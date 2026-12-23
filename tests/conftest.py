@@ -38,6 +38,7 @@ def make_http_flow(
     path: str = "/v1/items",
     req_headers: dict[str, str] | None = None,
     req_content: bytes = b"",
+    raw_req_content: bytes | None = None,
     status_code: int | None = 200,
     resp_headers: dict[str, str] | None = None,
     resp_content: bytes = b"{}",
@@ -66,6 +67,8 @@ def make_http_flow(
         timestamp_start=ts_start,
         timestamp_end=ts_start + 0.05 if ts_end is not None else None,
     )
+    if raw_req_content is not None:
+        flow.request.raw_content = raw_req_content
     if status_code is not None:
         resp_hdrs = Headers([])
         if resp_headers:

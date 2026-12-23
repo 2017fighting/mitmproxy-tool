@@ -121,6 +121,7 @@ class _ExtractedFlow:
     error_msg: str | None
     req_content_type: str | None
     resp_content_type: str | None
+    req_size_raw: int
     req_size_dec: int
     resp_size_raw: int
     resp_size_dec: int
@@ -623,7 +624,7 @@ def _extract_http_flow(
 
     bodies: list[_ExtractedBody] = []
     req_dec_bytes = req.get_content(strict=False)
-    _, req_size_dec, req_body, req_text = _extract_body(
+    req_size_raw, req_size_dec, req_body, req_text = _extract_body(
         "req", req.raw_content, req_dec_bytes, req_ct, req_ce
     )
     if req_body is not None:
@@ -816,6 +817,7 @@ def _extract_http_flow(
         error_msg=error_msg,
         req_content_type=req_ct,
         resp_content_type=resp_ct,
+        req_size_raw=req_size_raw,
         req_size_dec=req_size_dec,
         resp_size_raw=resp_size_raw,
         resp_size_dec=resp_size_dec,
@@ -890,6 +892,7 @@ def _extract_tcp_or_other_flow(flow: Any, file_seq: int, *, is_tcp: bool) -> _Ex
         error_msg=error_msg,
         req_content_type=None,
         resp_content_type=None,
+        req_size_raw=0,
         req_size_dec=0,
         resp_size_raw=0,
         resp_size_dec=0,
@@ -1036,6 +1039,7 @@ def build_index_db(
                     item.error_msg,
                     item.req_content_type,
                     item.resp_content_type,
+                    item.req_size_raw,
                     item.req_size_dec,
                     item.resp_size_raw,
                     item.resp_size_dec,
@@ -1132,10 +1136,10 @@ def build_index_db(
                     "id, file_seq, mitm_uuid, flow_type, ts_start, ts_end, "
                     "method, scheme, pretty_host, path, query, pretty_url, "
                     "status_code, error_msg, req_content_type, resp_content_type, "
-                    "req_size_dec, resp_size_raw, resp_size_dec, is_noise, "
+                    "req_size_raw, req_size_dec, resp_size_raw, resp_size_dec, is_noise, "
                     "noise_reason, fingerprint, request_fingerprint, redirect_parent_id, feature_tags_json, "
                     "error_category, conn_json"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     flow_rows,
                 )
             if header_rows:

@@ -116,6 +116,7 @@ class FlowInfo:
     error_msg: str | None
     req_content_type: str | None
     resp_content_type: str | None
+    req_size_raw: int
     req_size_dec: int
     resp_size_raw: int
     resp_size_dec: int
@@ -190,8 +191,8 @@ def load_flow_info(conn: sqlite3.Connection, flow_id: int) -> FlowInfo:
         SELECT
             id, mitm_uuid, flow_type, ts_start, ts_end, method, scheme,
             pretty_host, path, query, pretty_url, status_code, error_msg,
-            req_content_type, resp_content_type, req_size_dec, resp_size_raw,
-            resp_size_dec, feature_tags_json, error_category, conn_json
+            req_content_type, resp_content_type, req_size_raw, req_size_dec,
+            resp_size_raw, resp_size_dec, feature_tags_json, error_category, conn_json
         FROM flows
         WHERE id = ?
         """,
@@ -239,6 +240,7 @@ def load_flow_info(conn: sqlite3.Connection, flow_id: int) -> FlowInfo:
         error_msg=str(row["error_msg"]) if row["error_msg"] is not None else None,
         req_content_type=row["req_content_type"],
         resp_content_type=row["resp_content_type"],
+        req_size_raw=int(row["req_size_raw"]),
         req_size_dec=int(row["req_size_dec"]),
         resp_size_raw=int(row["resp_size_raw"]),
         resp_size_dec=int(row["resp_size_dec"]),
@@ -580,12 +582,13 @@ _MISSING_DETAIL = "not recorded in Capture"
 
 
 def _is_err_flow(flow: FlowInfo) -> bool:
-    if flow.error_msg is not None:
-        return True
-    return flow.status_code is not None and flow.status_code >= 400
+    """True only for transport/connection ERR Flows, not HTTP 4xx/5xx responses."""
+    return flow.error_msg is not None
 
 
 def _flow_error_category(flow: FlowInfo) -> str | None:
+    if flow.error_msg is None:
+        return None
     if flow.error_category:
         return flow.error_category
     conn = flow.connection or {}
@@ -594,7 +597,7 @@ def _flow_error_category(flow: FlowInfo) -> str | None:
     derived = classify_error_category(flow.error_msg, client_err, server_err)
     if derived is not None:
         return derived
-    return "unknown" if _is_err_flow(flow) else None
+    return "unknown"
 
 
 def _format_error_detail_lines(flow: FlowInfo) -> list[str]:

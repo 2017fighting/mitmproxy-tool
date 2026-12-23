@@ -11,7 +11,7 @@ from pathlib import Path
 
 from mitm_inspect.errors import UsageError
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 FTS_NOISE_BODY_MAX_BYTES = 65536
 
 SCHEMA_DDL = """
@@ -43,6 +43,7 @@ CREATE TABLE flows (
     error_msg TEXT,
     req_content_type TEXT,
     resp_content_type TEXT,
+    req_size_raw INTEGER NOT NULL DEFAULT 0,
     req_size_dec INTEGER NOT NULL DEFAULT 0,
     resp_size_raw INTEGER NOT NULL DEFAULT 0,
     resp_size_dec INTEGER NOT NULL DEFAULT 0,

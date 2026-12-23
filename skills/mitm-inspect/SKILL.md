@@ -22,7 +22,7 @@ mitm-inspect overview <file.mitm> --host api.example.com,3ds.provider.com
 
 - Reads the full Host Summary Table and the **Noise**-filtered, collapsed chronological **Signal** timeline (static assets, telemetry, **Soft-404**s, probes, and polling collapsed; repeated identical method + URL + request-body **Flows** collapse as `×N [#a..#b]` with `[repeat]` and `duplicate_of` in `--json`; failures and retries preserved).
 - Use `--exclude-host <h>` to drop background hosts, `--offset`/`--limit` when more than 80 timeline rows exist, `--include-static` when checking static JS bundles, or `--all` to reveal all **Noise** **Flow**s.
-- **Done when:** you have the target business hosts, milestone **Flow** `#ID`s, any **Redirect Chain**s, WebSocket connections (`WS(Nf)`), and failed/retried **Flow**s. `overview --json` labels failures with a derivable `error_category` (`tcp_reset`, `timeout`, `tls`, `dns`, or `unknown`).
+- **Done when:** you have the target business hosts, milestone **Flow** `#ID`s, any **Redirect Chain**s, WebSocket connections (`WS(Nf)`), and failed/retried **Flow**s. `overview --json` labels transport ERR Flows (`error_msg`) with a derivable `error_category` (`tcp_reset`, `timeout`, `tls`, `dns`, or `unknown`) and emits `null` for plain HTTP 4xx/5xx responses.
 - To enumerate matching calls directly (for example every `/api/payment/*` call or every `ERR` Flow), use `mitm-inspect flows <file.mitm> --url-pattern '/api/payment/' --status ERR`; `--host`, `--method`, `--status`, `--since`/`--until`, `--all`, and `--json` narrow the same Noise-filtered index.
 
 ### 2. Map session and auth state (`cookies`)
@@ -46,7 +46,7 @@ mitm-inspect show <file.mitm> <#id>
 
 - Inspects each milestone **Flow** within a `~4 KB` default budget (`--max-bytes` to adjust, `--all-headers` to show filtered boilerplate headers).
 - Renders smart JSON **Skeleton**s (surfacing tail keys and array discriminator values), caps oversized inline strings (such as embedded HTML), and annotates auto-decoded URL, form, multipart, and `[html-in-json]` payloads.
-- ERR **Flow**s add an `ERROR DETAIL:` block with the full recorded error string, elapsed time, request/response byte counts, and recorded client/server address, TLS version/cipher/subject, and ALPN; missing detail is labeled `not recorded in Capture`.
+- Transport ERR **Flow**s (`error_msg`) add an `ERROR DETAIL:` block with the full recorded error string, elapsed time, request/response byte counts, and recorded client/server address, TLS version/cipher/subject, and ALPN; missing detail is labeled `not recorded in Capture`. Plain HTTP 4xx/5xx responses are not transport ERR **Flow**s and emit no `ERROR DETAIL` block or error category.
 - **Done when:** you have the ordered endpoint sequence, required headers, request/response schemas, and a list of every dynamic parameter needed to reproduce the workflow.
 
 ### 4. Lock dynamic parameter Provenance (`trace`)
@@ -62,7 +62,7 @@ mitm-inspect trace <file.mitm> <#id> --all-fields --side req --json
 mitm-inspect trace <file.mitm> <raw-value>
 ```
 
-- **Batch provenance (`--all-fields`):** traces every non-constant leaf of one Flow in a single call — JSON body leaves, query params, named cookies, and custom headers — and renders a compact table (`LOCATOR | VALUE | ORIGIN | HOP CHAIN`) with each leaf's prior-Flow origin/locator + encoding hop chain, or `pre-existing` / `static JS`. Uses a depth limit and `--max-bytes` budget (default 4096) with hints; `--side` defaults to `req`; use `--json` for the full structured list.
+- **Batch provenance (`--all-fields`):** traces every non-constant leaf of one Flow in a single call — JSON body leaves, request query params, named cookies, and custom headers — and renders a compact table (`LOCATOR | VALUE | ORIGIN | HOP CHAIN`) with each leaf's prior-Flow origin/locator + encoding hop chain, or `pre-existing` / `static JS`. Uses a depth limit and `--max-bytes` budget (default 4096) with hints; `--side` defaults to `req` and `--side resp` excludes request query params. `--json` also enforces `--max-bytes`, truncating leaf values (`value_truncated`), omitting items (`omitted_by_budget`), and setting `truncated: true` with hints when capped.
 
 - **Tracing structured blobs:** passing `--field <blob>` for an encoded structured payload (such as a Base64/Base64url JSON 3DS parameter like `threeDSMethodData`, a JWT, or a URL-encoded JSON string) automatically decodes the blob and traces its inner dynamic fields across encoding boundaries (for example `[b64→json]` → `[b64url→json]`). You can also drill straight into an inner field with dotted syntax (such as `--field threeDSMethodData.threeDSServerTransID`).
 - **Container or missing `--field` paths:** `trace --field` traces scalar leaves. If the path is an object/array, the error lists child paths and suggests `body --keys --path <path>`; if the path is absent, the error lists available top-level keys for that side.
@@ -92,7 +92,7 @@ mitm-inspect ws <file.mitm> <#id>
 mitm-inspect search <file.mitm> <pattern> --host api.example.com
 ```
 
-- `body --schema` (`--path` optional, `--side req|resp`, `--max-bytes`, `--json`) distinguishes `int`/`float`/`bool`/`null`, groups heterogeneous arrays of objects by discriminator or key-set with observed counts, marks required/optional fields per variant, surfaces enum candidates for low-cardinality strings, and truncates samples. It downgrades progressively to fit the byte budget and prints next-step hints.
+- `body --schema` (`--path` optional, `--side req|resp`, `--max-bytes`, `--json`) distinguishes `int`/`float`/`bool`/`null`, groups heterogeneous arrays of objects by discriminator or key-set with counts over every array element (no 64-element sampling), marks required/optional fields per variant, surfaces enum candidates for low-cardinality strings, and truncates samples. It downgrades progressively to fit the byte budget and prints next-step hints.
 - When a drilled JSON sub-tree still exceeds `--max-bytes`, `body` downgrades to a **Skeleton** and prints the exact next-step command.
 - Use `ws --all-frames` only when you need to expand collapsed heartbeat runs, and `search --all` only when searching inside **Noise** (such as static JS bundles).
 - **Done when:** you have exact sample payloads and wire formats for every request and parser you need to implement.
@@ -102,6 +102,7 @@ mitm-inspect search <file.mitm> <pattern> --host api.example.com
 ```bash
 # Compare same-capture Flows (normalizes dynamic values; highlights semantic changes)
 mitm-inspect diff <file.mitm> <#id-a> <#id-b> --json
+mitm-inspect diff -f <file.mitm> <#id-a> <#id-b> --json  # or MITM_FILE=<file.mitm>
 
 # Compare a reimplemented client Capture against the original Capture
 mitm-inspect diff <cap-a.mitm> <#id-a> <cap-b.mitm> <#id-b> \
@@ -111,7 +112,7 @@ mitm-inspect diff <cap-a.mitm> <#id-a> <cap-b.mitm> <#id-b> \
 mitm-inspect export <file.mitm> <#id> --side req -o request.json
 
 # Bulk fixture export: bodies + manifest.json (Flow ID, timestamp offset, method, URL,
-# status, content-type, encoding tag, decoded/raw sizes, extracted artifact summaries)
+# status, content-type, encoding tag, decoded and raw wire sizes, artifact summaries)
 mitm-inspect export <file.mitm> --flows 155,156,157,182 --side both --out-dir fixtures/ --json
 mitm-inspect export <file.mitm> --host api.example.com --signal --out-dir fixtures/
 mitm-inspect export <file.mitm> --url-pattern '/api/payment/' --side resp --out-dir fixtures/
@@ -133,6 +134,6 @@ mitm-inspect export <file.mitm> --url-pattern '/api/payment/' --side resp --out-
 - **Stateless file addressing:** positional `<file.mitm>`, `-f/--file <file.mitm>`, or `MITM_FILE` env var.
 - **Flow filtering:** `mitm-inspect flows <file.mitm> [--host H] [--url-pattern REGEX] [--method M] [--status 200|2xx|4xx|ERR] [--since ID] [--until ID] [--all] [--json]` lists matching Flows with the same default Noise filtering as `overview`.
 - **Fixture export:** single `mitm-inspect export <file.mitm> <#id> --side req|resp -o <path> --json`; bulk `mitm-inspect export <file.mitm> --flows IDS|--url-pattern REGEX|--host H|--signal --side req|resp|both --out-dir DIR [--max-bytes N] [--json]` writes numbered body files plus `manifest.json` (budget-safe skip over the cap).
-- **Request-wire diff:** `mitm-inspect diff <file.mitm> <#id-a> <#id-b>` or `mitm-inspect diff <cap-a.mitm> <#id-a> <cap-b.mitm> <#id-b> [--ignore-values FIELD ...] [--mask [FIELD] ...] [--json]`; reports headers/cookies/query/body structurally with encoding-mismatch detection and same-capture dynamic-value normalization.
+- **Request-wire diff:** `mitm-inspect diff [file.mitm] <#id-a> <#id-b>` (positional capture, `-f/--file`, or `MITM_FILE`) or `mitm-inspect diff <cap-a.mitm> <#id-a> <cap-b.mitm> <#id-b> [--ignore-values FIELD ...] [--mask [FIELD] ...] [--json]`; reports headers/cookies/query/body structurally with encoding-mismatch detection and same-capture dynamic-value normalization.
 - **Cache management:** `mitm-inspect cache <list|clear|rebuild> [file.mitm]` (`cache list <file.mitm>` shows only that Capture's Index; omit it to list all; override cache directory with `--cache-dir` or `MITM_ANALYZER_CACHE_DIR`).
 - **Full flags:** run `mitm-inspect <command> --help` instead of guessing options.

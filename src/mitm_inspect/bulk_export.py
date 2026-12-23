@@ -132,11 +132,10 @@ def _preview(value: Any, limit: int = _ARTIFACT_PREVIEW_CHARS) -> str:
 
 
 def _raw_size_for_side(flow: Any, side: str) -> int:
-    """Return best-available raw wire size for a Flow side."""
+    """Return the persisted raw wire size for a Flow side."""
     if side == "resp":
         return int(flow.resp_size_raw)
-    # The Index stores decoded request size only; compressed request raw size is not persisted.
-    return int(flow.req_size_dec)
+    return int(flow.req_size_raw)
 
 
 def _body_filename(flow_id: int, side: str, content_type: str | None, is_text: bool) -> str:

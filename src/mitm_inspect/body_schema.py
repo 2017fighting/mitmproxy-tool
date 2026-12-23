@@ -20,7 +20,6 @@ from mitm_inspect.skeleton import (
 )
 
 SCHEMA_ENUM_MAX_DISTINCT = 8
-SCHEMA_MAX_ARRAY_SAMPLES = 64
 SCHEMA_MAX_DEPTH = 8
 
 _DISCRIMINATOR_PRIORITY: dict[str, int] = {
@@ -98,17 +97,6 @@ def _record_scalar(node: SchemaNode, type_name: str, value: Any) -> None:
                     node.distinct_strs_overflow = True
         else:
             node.distinct_strs_overflow = True
-
-
-def _sample_indices(length: int) -> list[int]:
-    if length <= SCHEMA_MAX_ARRAY_SAMPLES:
-        return list(range(length))
-    head = list(range(24))
-    tail = list(range(length - 8, length))
-    remaining = SCHEMA_MAX_ARRAY_SAMPLES - len(head) - len(tail)
-    mid_step = max(1, (length - 32) // max(1, remaining))
-    mid = list(range(24, length - 8, mid_step))[:remaining]
-    return sorted(set(head + mid + tail))
 
 
 def _choose_discriminator(dict_items: list[dict[str, Any]]) -> str | None:
@@ -271,9 +259,9 @@ def _merge_value(node: SchemaNode, value: Any, *, depth: int, max_depth: int) ->
             node.max_len = max(node.max_len, length)
         if length == 0:
             return
-        indices = _sample_indices(length)
-        sampled = [value[i] for i in indices]
-        _merge_array_items(node, sampled, depth=depth, max_depth=max_depth)
+        # Count every element so variant/key-set totals are exact even for long
+        # arrays; silently sampling would undercount or drop rare variants.
+        _merge_array_items(node, value, depth=depth, max_depth=max_depth)
         return
     node.types.add(type(value).__name__)
     node.count += 1

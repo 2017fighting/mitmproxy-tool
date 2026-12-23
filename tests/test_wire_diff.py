@@ -398,3 +398,65 @@ def test_diff_json_key_ordering_and_nested_array_paths(
         {"path": ".", "left_order": ["a", "b", "arr"], "right_order": ["b", "a", "arr"]}
     ]
     assert [e["path"] for e in body["changed"]] == [".arr[0].x"]
+
+
+def test_diff_same_capture_via_file_flag_and_mitm_file_env(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cap = write_capture(
+        tmp_path / "flag_diff.mitm",
+        [
+            make_http_flow(
+                method="POST",
+                path="/api/pay",
+                req_headers={"content-type": "application/json"},
+                req_content=b'{"amount": 10}',
+                ts_start=1.0,
+            ),
+            make_http_flow(
+                method="POST",
+                path="/api/pay",
+                req_headers={"content-type": "application/json"},
+                req_content=b'{"amount": 12}',
+                ts_start=2.0,
+            ),
+        ],
+    )
+
+    # -f/--file supplies the capture, leaving two positional Flow IDs.
+    code, out, err = _run_cli(
+        ["diff", "-f", str(cap), "1", "2", "--cache-dir", str(cache_dir), "--json"],
+        capsys,
+    )
+    assert code == 0, err
+    data = json.loads(out)
+    assert data["same_capture"] is True
+    assert data["left"]["flow_id"] == 1
+    assert data["right"]["flow_id"] == 2
+    assert data["has_differences"] is True
+
+    # MITM_FILE supplies the capture for the same 2-positional form.
+    monkeypatch.setenv("MITM_FILE", str(cap))
+    code, out_env, err_env = _run_cli(
+        ["diff", "1", "2", "--cache-dir", str(cache_dir), "--json"], capsys
+    )
+    assert code == 0, err_env
+    assert json.loads(out_env)["same_capture"] is True
+
+    code, text, err_text = _run_cli(
+        ["diff", "-f", str(cap), "1", "2", "--cache-dir", str(cache_dir)], capsys
+    )
+    assert code == 0, err_text
+    assert "Diff:" in text and "#1" in text and "#2" in text
+
+    # Two IDs without -f or MITM_FILE fail with usage exit 2 and empty stdout.
+    monkeypatch.delenv("MITM_FILE", raising=False)
+    code, out_bad, err_bad = _run_cli(
+        ["diff", "1", "2", "--cache-dir", str(cache_dir)], capsys
+    )
+    assert code == 2
+    assert out_bad == ""
+    assert "No capture file specified" in err_bad

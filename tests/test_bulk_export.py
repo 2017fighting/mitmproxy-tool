@@ -421,3 +421,59 @@ def test_bulk_export_usage_and_missing_flow_errors(
     assert meta["flow_id"] == 1
     assert meta["side"] == "req"
     assert dest.is_file()
+
+
+def test_bulk_export_request_raw_size_reports_gzip_wire_bytes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    req_json = json.dumps(
+        {"sessionId": "sess-gzip-request", "payload": "request-body-" + "z" * 300}
+    ).encode("utf-8")
+    gz_req = gzip.compress(req_json)
+    assert len(gz_req) < len(req_json)
+    cap = write_capture(
+        tmp_path / "gzip_req.mitm",
+        [
+            make_http_flow(
+                method="POST",
+                pretty_host="api.shop.test",
+                path="/api/gzip-request",
+                req_headers={
+                    "content-type": "application/json",
+                    "content-encoding": "gzip",
+                },
+                req_content=req_json,
+                raw_req_content=gz_req,
+                resp_headers={"content-type": "application/json"},
+                resp_content=b'{"ok":true}',
+            )
+        ],
+    )
+    out_dir = tmp_path / "gzip-out"
+
+    code, out, err = _run_cli(
+        [
+            "export",
+            str(cap),
+            "--flows",
+            "1",
+            "--side",
+            "req",
+            "--out-dir",
+            str(out_dir),
+            "--cache-dir",
+            str(cache_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert code == 0, err
+    manifest = json.loads(out)
+    req_side = manifest["flows"][0]["sides"]["req"]
+    assert req_side["raw_size"] == len(gz_req)
+    assert req_side["decoded_size"] == len(req_json)
+    assert req_side["raw_size"] < req_side["decoded_size"]
+    assert req_side["encoding_tag"] == "gzip"
+    assert req_side["written"] is True
+    assert (out_dir / req_side["file"]).read_bytes() == req_json

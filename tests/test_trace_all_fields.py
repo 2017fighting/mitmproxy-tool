@@ -80,7 +80,17 @@ def test_trace_all_fields_json_traces_body_query_cookie_and_custom_header_leaves
     cache_dir = tmp_path / "cache"
 
     code, out, err = _run_cli(
-        ["trace", str(cap), "#3", "--all-fields", "--cache-dir", str(cache_dir), "--json"],
+        [
+            "trace",
+            str(cap),
+            "#3",
+            "--all-fields",
+            "--max-bytes",
+            "12000",
+            "--cache-dir",
+            str(cache_dir),
+            "--json",
+        ],
         capsys,
     )
     assert code == 0, err
@@ -230,3 +240,134 @@ def test_trace_all_fields_side_resp_and_budget_truncation(
     assert code != 0
     assert out_bad == ""
     assert "not allowed with argument" in err_bad
+
+
+def test_trace_all_fields_json_obeys_max_bytes_with_truncation_and_hints(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    large_value = "A" * 10240
+    cap = write_capture(
+        tmp_path / "large_leaf.mitm",
+        [
+            make_http_flow(
+                method="POST",
+                path="/api/large",
+                req_headers={"content-type": "application/json"},
+                req_content=json.dumps({"large": large_value}).encode("utf-8"),
+                resp_headers={"content-type": "application/json"},
+                resp_content=b'{"ok":true}',
+            )
+        ],
+    )
+
+    code, out, err = _run_cli(
+        [
+            "trace",
+            str(cap),
+            "1",
+            "--all-fields",
+            "--max-bytes",
+            "200",
+            "--cache-dir",
+            str(cache_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert code == 0, err
+    assert len(out.encode("utf-8")) <= 200
+    data = json.loads(out)
+    assert data["truncated"] is True
+    assert data["omitted_by_budget"] >= 1
+    assert data["hints"] and any("--max-bytes" in h for h in data["hints"])
+    assert large_value not in out
+
+    # With more room the leaf is included but its value is explicitly truncated.
+    code, out2, err2 = _run_cli(
+        [
+            "trace",
+            str(cap),
+            "1",
+            "--all-fields",
+            "--max-bytes",
+            "900",
+            "--cache-dir",
+            str(cache_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert code == 0, err2
+    assert len(out2.encode("utf-8")) <= 900
+    data2 = json.loads(out2)
+    assert data2["truncated"] is True
+    assert len(data2["items"]) == 1
+    item = data2["items"][0]
+    assert item["value_truncated"] is True
+    assert item["value"].endswith("...")
+    assert len(item["value"]) < len(large_value)
+    assert item["value_bytes"] == len(large_value)
+    assert data2["hints"] and any("--max-bytes" in h for h in data2["hints"])
+
+
+def test_trace_all_fields_response_side_excludes_request_query_params(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cap = write_capture(
+        tmp_path / "resp_query.mitm",
+        [
+            make_http_flow(
+                method="POST",
+                path="/api/booking?lang=en&pnr=6VAP26",
+                req_headers={"content-type": "application/json"},
+                req_content=b'{"requestField":"req-value-123"}',
+                resp_headers={"content-type": "application/json"},
+                resp_content=json.dumps({"responseField": "resp-value-123"}).encode("utf-8"),
+            )
+        ],
+    )
+
+    code, out_json, err = _run_cli(
+        [
+            "trace",
+            str(cap),
+            "1",
+            "--all-fields",
+            "--side",
+            "resp",
+            "--cache-dir",
+            str(cache_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert code == 0, err
+    data = json.loads(out_json)
+    assert data["side"] == "resp"
+    assert all(item["kind"] != "query" for item in data["items"])
+    assert all(item["locator"] != "lang" for item in data["items"])
+    by_key = {(item["kind"], item["locator"]) for item in data["items"]}
+    assert ("field", ".responseField") in by_key
+    assert ("field", ".requestField") not in by_key
+
+    # Request side still reports query parameters.
+    code, out_req, _ = _run_cli(
+        [
+            "trace",
+            str(cap),
+            "1",
+            "--all-fields",
+            "--side",
+            "req",
+            "--cache-dir",
+            str(cache_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert code == 0
+    req_kinds = {(item["kind"], item["locator"]) for item in json.loads(out_req)["items"]}
+    assert ("query", "lang") in req_kinds
+    assert ("field", ".requestField") in req_kinds
