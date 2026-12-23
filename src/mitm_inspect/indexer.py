@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mitm_inspect.classifier import FlowClassificationInput, classify_flows
 from mitm_inspect.errors import CaptureNotFoundError, CaptureReadError
 from mitm_inspect.schema import (
     SCHEMA_VERSION,
@@ -104,6 +105,8 @@ class _ExtractedFlow:
     bodies: list[_ExtractedBody]
     cookies: list[tuple[str, str, str, str, str]]  # (host, name, value, event_type, attrs_json)
     ws_messages: list[_ExtractedWsMessage]
+    req_body_bytes: bytes | None = None
+    resp_body_bytes: bytes | None = None
 
 
 def _parse_content_type(content_type: str | None) -> tuple[str, str | None]:
@@ -306,6 +309,7 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
 
     resp_size_raw = 0
     resp_size_dec = 0
+    resp_dec_bytes: bytes | None = None
     if resp is not None:
         resp_dec_bytes = resp.get_content(strict=False)
         resp_size_raw, resp_size_dec, resp_body = _extract_body(
@@ -354,6 +358,8 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
         tags.append(f"Set-Cookie×{set_cookie_count}")
     if error_msg:
         tags.append(f"ERR:{_short_error(error_msg)}")
+    elif status_code is not None and status_code >= 400:
+        tags.append(f"ERR:{status_code}")
 
     return _ExtractedFlow(
         file_seq=file_seq,
@@ -379,6 +385,8 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
         bodies=bodies,
         cookies=cookies,
         ws_messages=ws_messages,
+        req_body_bytes=req_dec_bytes or None,
+        resp_body_bytes=resp_dec_bytes or None,
     )
 
 
@@ -484,6 +492,31 @@ def build_index_db(
     # Stable chronological 1-based Flow IDs sorted by (timestamp_start, file_seq).
     extracted.sort(key=lambda item: (item.ts_start, item.file_seq))
 
+    classification_inputs = [
+        FlowClassificationInput(
+            flow_id=flow_id,
+            flow_type=item.flow_type,
+            ts_start=item.ts_start,
+            method=item.method,
+            scheme=item.scheme,
+            pretty_host=item.pretty_host,
+            path=item.path,
+            query=item.query,
+            pretty_url=item.pretty_url,
+            status_code=item.status_code,
+            error_msg=item.error_msg,
+            req_content_type=item.req_content_type,
+            resp_content_type=item.resp_content_type,
+            req_size_dec=item.req_size_dec,
+            resp_size_dec=item.resp_size_dec,
+            req_body_bytes=item.req_body_bytes,
+            resp_body_bytes=item.resp_body_bytes,
+            resp_headers=tuple((hname, hval) for side, hname, hval in item.headers if side == "resp"),
+        )
+        for flow_id, item in enumerate(extracted, start=1)
+    ]
+    classifications = classify_flows(classification_inputs)
+
     if extracted:
         capture_span_s = max(0.0, extracted[-1].ts_start - extracted[0].ts_start)
     else:
@@ -502,7 +535,15 @@ def build_index_db(
         cookie_rows: list[tuple[Any, ...]] = []
         ws_rows: list[tuple[Any, ...]] = []
 
-        for flow_id, item in enumerate(extracted, start=1):
+        for flow_id, (item, cls) in enumerate(zip(extracted, classifications), start=1):
+            tags = list(item.feature_tags)
+            if cls.html_form_count > 0:
+                tags = [
+                    f"HTML(form×{cls.html_form_count})" if t == "HTML" else t
+                    for t in tags
+                ]
+            if cls.noise_reason == "polling" and "polling" not in tags:
+                tags.append("polling")
             flow_rows.append(
                 (
                     flow_id,
@@ -524,11 +565,11 @@ def build_index_db(
                     item.req_size_dec,
                     item.resp_size_raw,
                     item.resp_size_dec,
-                    0,  # is_noise (classified in Ticket 02)
-                    None,  # noise_reason
-                    None,  # fingerprint
-                    None,  # redirect_parent_id
-                    json.dumps(item.feature_tags, ensure_ascii=False),
+                    1 if cls.is_noise else 0,
+                    cls.noise_reason,
+                    cls.fingerprint,
+                    cls.redirect_parent_id,
+                    json.dumps(tags, ensure_ascii=False),
                 )
             )
             for side, hname, hval in item.headers:
