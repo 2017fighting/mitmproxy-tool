@@ -18,32 +18,12 @@ from mitm_inspect.cache import (
     resolve_cache_dir,
 )
 from mitm_inspect.errors import MitmInspectError, UsageError
-from mitm_inspect.inspect_flow import (
-    body_to_dict,
-    export_body,
-    format_body_text,
-    format_show_text,
-    query_body,
-    query_show,
-    show_to_dict,
-)
-from mitm_inspect.overview import (
-    DEFAULT_TIMELINE_LIMIT,
-    OverviewOptions,
-    format_bytes,
-    format_overview_text,
-    overview_to_dict,
-    query_overview,
-)
 from mitm_inspect.schema import open_db, parse_flow_id
-from mitm_inspect.skeleton import DEFAULT_BUDGET_BYTES
-from mitm_inspect.ws import (
-    DEFAULT_WS_LIMIT,
-    WsOptions,
-    format_ws_text,
-    query_ws,
-    ws_to_dict,
-)
+
+_DEFAULT_TIMELINE_LIMIT = 80
+_DEFAULT_BUDGET_BYTES = 4096
+_DEFAULT_WS_LIMIT = 50
+_DEFAULT_SEARCH_LIMIT = 50
 
 MITM_FILE_ENV = "MITM_FILE"
 
@@ -117,8 +97,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_overview.add_argument(
         "--limit",
         type=int,
-        default=DEFAULT_TIMELINE_LIMIT,
-        help=f"Maximum timeline rows to display (default: {DEFAULT_TIMELINE_LIMIT}).",
+        default=_DEFAULT_TIMELINE_LIMIT,
+        help=f"Maximum timeline rows to display (default: {_DEFAULT_TIMELINE_LIMIT}).",
     )
     p_overview.add_argument(
         "--offset",
@@ -159,8 +139,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_show.add_argument(
         "--max-bytes",
         type=int,
-        default=DEFAULT_BUDGET_BYTES,
-        help=f"Maximum byte budget for show output (default: {DEFAULT_BUDGET_BYTES}).",
+        default=_DEFAULT_BUDGET_BYTES,
+        help=f"Maximum byte budget for show output (default: {_DEFAULT_BUDGET_BYTES}).",
     )
     p_show.add_argument(
         "--json",
@@ -218,8 +198,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_body.add_argument(
         "--max-bytes",
         type=int,
-        default=DEFAULT_BUDGET_BYTES,
-        help=f"Maximum byte budget before Skeleton downgrade (default: {DEFAULT_BUDGET_BYTES}).",
+        default=_DEFAULT_BUDGET_BYTES,
+        help=f"Maximum byte budget before Skeleton downgrade (default: {_DEFAULT_BUDGET_BYTES}).",
     )
     p_body.add_argument(
         "--json",
@@ -315,8 +295,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument(
         "--limit",
         type=int,
-        default=DEFAULT_WS_LIMIT,
-        help=f"Maximum frame entries to display (default: {DEFAULT_WS_LIMIT}).",
+        default=_DEFAULT_WS_LIMIT,
+        help=f"Maximum frame entries to display (default: {_DEFAULT_WS_LIMIT}).",
     )
     p_ws.add_argument(
         "--offset",
@@ -325,6 +305,92 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Frame entry pagination offset (default: 0).",
     )
     p_ws.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON to stdout.",
+    )
+
+    # 7. search <file> <pattern>
+    p_search = subparsers.add_parser(
+        "search",
+        help="Fast full-text (FTS5) and regex search across URLs, headers, bodies, WS, and artifacts.",
+    )
+    _add_shared_flags(p_search, suppress_defaults=True)
+    p_search.add_argument(
+        "pos1",
+        metavar="CAPTURE_OR_PATTERN",
+        help="Capture file path (when followed by PATTERN), or PATTERN when using -f or MITM_FILE.",
+    )
+    p_search.add_argument(
+        "pos2",
+        nargs="?",
+        default=None,
+        metavar="PATTERN",
+        help="Keyword or regex pattern to search for.",
+    )
+    p_search.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        help="Include only matches on this host (repeatable or comma-separated).",
+    )
+    p_search.add_argument(
+        "--side",
+        choices=("req", "resp"),
+        default=None,
+        help="Restrict matches to request or response side.",
+    )
+    p_search.add_argument(
+        "--all",
+        dest="show_all",
+        action="store_true",
+        help="Include Noise flows (static assets, telemetry, soft-404s, etc.).",
+    )
+    p_search.add_argument(
+        "--limit",
+        type=int,
+        default=_DEFAULT_SEARCH_LIMIT,
+        help=f"Maximum matches to return (default: {_DEFAULT_SEARCH_LIMIT}).",
+    )
+    p_search.add_argument(
+        "--regex",
+        "-E",
+        action="store_true",
+        help="Treat pattern strictly as a regular expression.",
+    )
+    p_search.add_argument(
+        "--case-sensitive",
+        action="store_true",
+        help="Perform case-sensitive matching.",
+    )
+    p_search.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON to stdout.",
+    )
+
+    # 8. cookies <file>
+    p_cookies = subparsers.add_parser(
+        "cookies",
+        help="Show per-host cookie lifecycle (Server Set-Cookie, JS-written, Pre-existing).",
+    )
+    _add_shared_flags(p_cookies, suppress_defaults=True)
+    p_cookies.add_argument(
+        "file_pos",
+        nargs="?",
+        default=None,
+        metavar="CAPTURE",
+        help="Path to .mitm Capture file (or pass -f/--file or set MITM_FILE).",
+    )
+    p_cookies.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        help="Include only cookies for this host (repeatable or comma-separated).",
+    )
+    p_cookies.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -402,6 +468,13 @@ def _parse_host_list(values: list[str]) -> tuple[str, ...]:
 
 
 def _handle_overview(args: argparse.Namespace) -> int:
+    from mitm_inspect.overview import (
+        OverviewOptions,
+        format_overview_text,
+        overview_to_dict,
+        query_overview,
+    )
+
     if args.limit < 0:
         raise UsageError("--limit must be >= 0")
     if args.offset < 0:
@@ -440,6 +513,8 @@ def _handle_overview(args: argparse.Namespace) -> int:
 
 
 def _handle_show(args: argparse.Namespace) -> int:
+    from mitm_inspect.inspect_flow import format_show_text, query_show, show_to_dict
+
     if args.max_bytes < 128:
         raise UsageError("--max-bytes must be >= 128")
     capture_path, flow_id = resolve_capture_and_flow_id(args)
@@ -465,6 +540,8 @@ def _handle_show(args: argparse.Namespace) -> int:
 
 
 def _handle_body(args: argparse.Namespace) -> int:
+    from mitm_inspect.inspect_flow import body_to_dict, format_body_text, query_body
+
     if args.max_bytes < 128:
         raise UsageError("--max-bytes must be >= 128")
     capture_path, flow_id = resolve_capture_and_flow_id(args)
@@ -494,6 +571,8 @@ def _handle_body(args: argparse.Namespace) -> int:
 
 
 def _handle_export(args: argparse.Namespace) -> int:
+    from mitm_inspect.inspect_flow import export_body
+
     capture_path, flow_id = resolve_capture_and_flow_id(args)
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
 
@@ -528,6 +607,8 @@ def _handle_export(args: argparse.Namespace) -> int:
 
 
 def _handle_ws(args: argparse.Namespace) -> int:
+    from mitm_inspect.ws import WsOptions, format_ws_text, query_ws, ws_to_dict
+
     if args.limit < 0:
         raise UsageError("--limit must be >= 0")
     if args.offset < 0:
@@ -584,6 +665,8 @@ def _handle_cache(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "as_json", False))
 
     if action == "list":
+        from mitm_inspect.overview import format_bytes
+
         entries = list_cache(cache_dir)
         if as_json:
             payload: dict[str, Any] = {
@@ -683,6 +766,95 @@ def _handle_cache(args: argparse.Namespace) -> int:
     raise UsageError(f"Unknown cache action: {action}")
 
 
+def resolve_capture_and_pattern(args: argparse.Namespace) -> tuple[Path, str]:
+    """Resolve `(capture_path, pattern)` from `<file> <pattern>` or `<pattern>` + `-f`/`MITM_FILE`."""
+    pos1: str = args.pos1
+    pos2: str | None = args.pos2
+    if pos2 is not None:
+        file_pos: str | None = pos1
+        pattern = pos2
+    else:
+        file_pos = None
+        pattern = pos1
+
+    capture_path = resolve_capture_path(
+        file_pos,
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
+    return capture_path, pattern
+
+
+def _handle_search(args: argparse.Namespace) -> int:
+    from mitm_inspect.search import (
+        SearchOptions,
+        format_search_text,
+        query_search,
+        search_to_dict,
+    )
+
+    if args.limit < 0:
+        raise UsageError("--limit must be >= 0")
+
+    capture_path, pattern = resolve_capture_and_pattern(args)
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+    options = SearchOptions(
+        hosts=_parse_host_list(args.host),
+        side=args.side,
+        include_noise=bool(args.show_all),
+        limit=int(args.limit),
+        regex=bool(args.regex),
+        case_sensitive=bool(args.case_sensitive),
+    )
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_search(conn, pattern, options)
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(search_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_search_text(report, display_file=str(capture_path)))
+    return 0
+
+
+def _handle_cookies(args: argparse.Namespace) -> int:
+    from mitm_inspect.cookies import (
+        CookiesOptions,
+        cookies_to_dict,
+        format_cookies_text,
+        query_cookies,
+    )
+
+    capture_path = resolve_capture_path(
+        getattr(args, "file_pos", None),
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
+
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+    options = CookiesOptions(hosts=_parse_host_list(args.host))
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_cookies(conn, options)
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(cookies_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_cookies_text(report, display_file=str(capture_path)))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the `mitm-inspect` CLI and return a POSIX exit status code."""
     parser = _build_parser()
@@ -708,6 +880,10 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_cache(args)
         if args.command == "ws":
             return _handle_ws(args)
+        if args.command == "search":
+            return _handle_search(args)
+        if args.command == "cookies":
+            return _handle_cookies(args)
         raise UsageError(f"Unknown command: {args.command}")
     except MitmInspectError as exc:
         print(f"Error: {exc}", file=sys.stderr)

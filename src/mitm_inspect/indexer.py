@@ -23,12 +23,13 @@ from mitm_inspect.classifier import FlowClassificationInput, classify_flows
 from mitm_inspect.errors import CaptureNotFoundError, CaptureReadError
 from mitm_inspect.html_extract import extract_html
 from mitm_inspect.schema import (
+    FTS_NOISE_BODY_MAX_BYTES,
     SCHEMA_VERSION,
     init_schema,
     normalize_charset,
     sanitize_str,
 )
-from mitm_inspect.ws import detect_ws_heartbeats
+from mitm_inspect.ws import detect_ws_heartbeats, extract_ws_searchable_text
 
 _TEXT_MIME_SUBSTRINGS = (
     "json",
@@ -77,6 +78,7 @@ class _ExtractedBody:
     is_text: bool
     size_dec: int
     blob_zlib: bytes
+    clean_text: str | None = None
 
 
 @dataclass
@@ -88,6 +90,7 @@ class _ExtractedWsMessage:
     is_heartbeat: bool
     size: int
     payload_zlib: bytes | None
+    searchable_text: str | None = None
 
 
 @dataclass
@@ -126,6 +129,7 @@ class _ExtractedFlow:
     artifacts: list[_ExtractedArtifactRow]
     req_body_bytes: bytes | None = None
     resp_body_bytes: bytes | None = None
+    pending_html_resp_text: str | None = None
 
 
 def _parse_content_type(content_type: str | None) -> tuple[str, str | None]:
@@ -181,9 +185,17 @@ def _extract_body(
     is_text, charset = _is_text_payload(content_type, decoded_content)
     clean_text: str | None = None
     if is_text:
-        # Sanitize with errors="replace" so unpaired UTF-16 surrogates never reach SQLite/JSON.
-        clean_text = decoded_content.decode(charset, errors="replace")
-        stored_bytes = clean_text.encode("utf-8")
+        if charset == "utf-8":
+            try:
+                clean_text = decoded_content.decode("utf-8")
+                stored_bytes = decoded_content
+            except UnicodeDecodeError:
+                # Sanitize with errors="replace" so unpaired UTF-16 surrogates never reach SQLite/JSON.
+                clean_text = decoded_content.decode("utf-8", errors="replace")
+                stored_bytes = clean_text.encode("utf-8")
+        else:
+            clean_text = decoded_content.decode(charset, errors="replace")
+            stored_bytes = clean_text.encode("utf-8")
     else:
         stored_bytes = decoded_content
 
@@ -199,6 +211,7 @@ def _extract_body(
             is_text=is_text,
             size_dec=dec_size,
             blob_zlib=compressed,
+            clean_text=clean_text,
         ),
         clean_text,
     )
@@ -252,6 +265,11 @@ def _extract_ws_messages(ws: Any) -> list[_ExtractedWsMessage]:
         staged, heartbeat_flags, strict=True
     ):
         payload_zlib = zlib.compress(stored_bytes, level=1) if stored_bytes else None
+        searchable = (
+            extract_ws_searchable_text(stored_bytes, is_text=is_text)
+            if (not is_hb and stored_bytes)
+            else None
+        )
         extracted.append(
             _ExtractedWsMessage(
                 frame_idx=frame_idx,
@@ -261,6 +279,7 @@ def _extract_ws_messages(ws: Any) -> list[_ExtractedWsMessage]:
                 is_heartbeat=is_hb,
                 size=len(stored_bytes),
                 payload_zlib=payload_zlib,
+                searchable_text=searchable,
             )
         )
     return extracted
@@ -494,8 +513,7 @@ def _extract_http_flow(
     flow: Any,
     file_seq: int,
     decode_memo: dict[str, DecodedBlob | None],
-    html_memo: dict[str, list[tuple[str, str, str]]],
-    script_memo: dict[str, Any],
+    cookie_hdr_memo: dict[tuple[str, ...], list[tuple[str, str]]],
 ) -> _ExtractedFlow:
     req = flow.request
     resp = flow.response
@@ -571,8 +589,17 @@ def _extract_http_flow(
             bodies.append(resp_body)
 
     cookies: list[tuple[str, str, str, str, str]] = []
-    for cname, cval in req.cookies.items(multi=True):
-        cookies.append((pretty_host, sanitize_str(cname), sanitize_str(cval), "sent", "{}"))
+    raw_cookie_hdrs = tuple(req.headers.get_all("cookie"))
+    if raw_cookie_hdrs:
+        parsed_req_cookies = cookie_hdr_memo.get(raw_cookie_hdrs)
+        if parsed_req_cookies is None:
+            parsed_req_cookies = [
+                (sanitize_str(cname), sanitize_str(cval))
+                for cname, cval in req.cookies.items(multi=True)
+            ]
+            cookie_hdr_memo[raw_cookie_hdrs] = parsed_req_cookies
+        for cname, cval in parsed_req_cookies:
+            cookies.append((pretty_host, cname, cval, "sent", "{}"))
 
     set_cookie_count = 0
     if resp is not None:
@@ -704,11 +731,12 @@ def _extract_http_flow(
     elif req_text and ("json" in req_mime or req_text.lstrip().startswith(("{", "["))):
         _collect_json_body_artifacts("req", req_text, artifacts, decode_memo)
 
-    # 5. Response body artifacts (HTML forms / 4-pattern JS state / redirects, or JSON / HTML-in-JSON)
+    # 5. Response body artifacts (JSON / HTML-in-JSON now; full HTML deferred until after noise classification)
+    pending_html_resp_text: str | None = None
     if resp_text:
         resp_head = resp_text.lstrip()[:64].lower()
         if "html" in resp_mime or resp_head.startswith(("<!doctype html", "<html", "<form")):
-            _collect_html_body_artifacts("resp", resp_text, artifacts, html_memo, script_memo)
+            pending_html_resp_text = resp_text
         elif "json" in resp_mime or resp_head.startswith(("{", "[")):
             _collect_json_body_artifacts("resp", resp_text, artifacts, decode_memo)
 
@@ -739,6 +767,7 @@ def _extract_http_flow(
         artifacts=artifacts,
         req_body_bytes=req_dec_bytes or None,
         resp_body_bytes=resp_dec_bytes or None,
+        pending_html_resp_text=pending_html_resp_text,
     )
 
 
@@ -830,13 +859,14 @@ def build_index_db(
     decode_memo: dict[str, DecodedBlob | None] = {}
     html_memo: dict[str, list[tuple[str, str, str]]] = {}
     script_memo: dict[str, Any] = {}
+    cookie_hdr_memo: dict[tuple[str, ...], list[tuple[str, str]]] = {}
     try:
         with capture_path.open("rb") as fh:
             reader = FlowReader(fh)
             for file_seq, flow in enumerate(reader.stream()):
                 if isinstance(flow, HTTPFlow):
                     extracted.append(
-                        _extract_http_flow(flow, file_seq, decode_memo, html_memo, script_memo)
+                        _extract_http_flow(flow, file_seq, decode_memo, cookie_hdr_memo)
                     )
                 elif isinstance(flow, TCPFlow):
                     extracted.append(_extract_tcp_or_other_flow(flow, file_seq, is_tcp=True))
@@ -893,8 +923,17 @@ def build_index_db(
         cookie_rows: list[tuple[Any, ...]] = []
         ws_rows: list[tuple[Any, ...]] = []
         artifact_rows: list[tuple[Any, ...]] = []
+        fts_rows: list[tuple[Any, ...]] = []
 
         for flow_id, (item, cls) in enumerate(zip(extracted, classifications), start=1):
+            if item.pending_html_resp_text and cls.noise_reason != "soft-404":
+                _collect_html_body_artifacts(
+                    "resp",
+                    item.pending_html_resp_text,
+                    item.artifacts,
+                    html_memo,
+                    script_memo,
+                )
             tags = list(item.feature_tags)
             if cls.html_form_count > 0:
                 tags = [
@@ -931,8 +970,22 @@ def build_index_db(
                     json.dumps(tags, ensure_ascii=False),
                 )
             )
+            if item.pretty_url:
+                fts_rows.append((flow_id, "req", "url", "url", item.pretty_url))
+
+            req_hdr_lines: list[str] = []
+            resp_hdr_lines: list[str] = []
             for side, hname, hval in item.headers:
                 header_rows.append((flow_id, side, hname, hval))
+                if side == "req":
+                    req_hdr_lines.append(f"{hname}: {hval}")
+                else:
+                    resp_hdr_lines.append(f"{hname}: {hval}")
+            if req_hdr_lines:
+                fts_rows.append((flow_id, "req", "header", "headers", "\n".join(req_hdr_lines)))
+            if resp_hdr_lines:
+                fts_rows.append((flow_id, "resp", "header", "headers", "\n".join(resp_hdr_lines)))
+
             for body in item.bodies:
                 body_rows.append(
                     (
@@ -944,8 +997,13 @@ def build_index_db(
                         body.blob_zlib,
                     )
                 )
+                if body.is_text and body.clean_text:
+                    if not cls.is_noise or body.size_dec <= FTS_NOISE_BODY_MAX_BYTES:
+                        fts_rows.append((flow_id, body.side, "body", "body", body.clean_text))
+
             for host, cname, cval, event_type, attrs_json in item.cookies:
                 cookie_rows.append((flow_id, host, cname, cval, event_type, attrs_json))
+
             for wm in item.ws_messages:
                 ws_rows.append(
                     (
@@ -959,8 +1017,18 @@ def build_index_db(
                         wm.payload_zlib,
                     )
                 )
+                if not wm.is_heartbeat and wm.searchable_text:
+                    ws_side = "req" if wm.from_client else "resp"
+                    fts_rows.append(
+                        (flow_id, ws_side, "ws", f"ws[{wm.frame_idx}]", wm.searchable_text)
+                    )
+
             for art in item.artifacts:
                 artifact_rows.append((flow_id, art.side, art.kind, art.locator, art.decoded_text))
+                if art.kind != "html_meta" and art.decoded_text:
+                    fts_rows.append(
+                        (flow_id, art.side, "artifact", f"{art.kind}:{art.locator}", art.decoded_text)
+                    )
 
         with conn:
             conn.execute(
@@ -1020,6 +1088,13 @@ def build_index_db(
                     "flow_id, side, kind, locator, decoded_text"
                     ") VALUES (?, ?, ?, ?, ?)",
                     artifact_rows,
+                )
+            if fts_rows:
+                conn.executemany(
+                    "INSERT INTO search_fts ("
+                    "flow_id, side, kind, locator, content"
+                    ") VALUES (?, ?, ?, ?, ?)",
+                    fts_rows,
                 )
     finally:
         conn.close()

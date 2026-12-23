@@ -10,7 +10,8 @@ from pathlib import Path
 
 from mitm_inspect.errors import UsageError
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+FTS_NOISE_BODY_MAX_BYTES = 65536
 
 SCHEMA_DDL = """
 CREATE TABLE meta (
