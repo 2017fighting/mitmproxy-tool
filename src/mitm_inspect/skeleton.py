@@ -8,7 +8,11 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qsl
+from mitm_inspect.auto_decode import (
+    decode_form_urlencoded,
+    decode_multipart_bytes,
+    format_decoded_tag,
+)
 
 DEFAULT_BUDGET_BYTES = 4096
 DEFAULT_INLINE_BODY_LIMIT = 2048
@@ -764,45 +768,28 @@ def build_form_skeleton(
     raw_bytes = len(text.encode("utf-8"))
     ct_lower = (content_type or "").lower()
 
-    fields_info: list[dict[str, Any]] = []
     if "multipart/form-data" in ct_lower:
-        boundary = _extract_multipart_boundary(content_type, text)
-        if boundary:
-            parts = text.split(f"--{boundary}")
-            for part in parts:
-                stripped = part.strip()
-                if not stripped or stripped == "--":
-                    continue
-                if "\r\n\r\n" in part:
-                    hdr_blk, body_blk = part.split("\r\n\r\n", 1)
-                elif "\n\n" in part:
-                    hdr_blk, body_blk = part.split("\n\n", 1)
-                else:
-                    continue
-                body_blk = body_blk.rstrip("\r\n")
-                name_m = re.search(r'name="([^"]*)"', hdr_blk)
-                fname_m = re.search(r'filename="([^"]*)"', hdr_blk)
-                part_ct_m = re.search(r"content-type:\s*([^\r\n]+)", hdr_blk, re.IGNORECASE)
-                fields_info.append(
-                    {
-                        "name": name_m.group(1) if name_m else "<unnamed>",
-                        "filename": fname_m.group(1) if fname_m else None,
-                        "content_type": part_ct_m.group(1).strip() if part_ct_m else None,
-                        "size_bytes": len(body_blk.encode("utf-8")),
-                        "preview": cap_string_value(body_blk, max_len=64),
-                    }
-                )
+        parsed_fields = decode_multipart_bytes(text.encode("utf-8"), content_type)
         kind = "multipart"
     else:
-        for k, v in parse_qsl(text, keep_blank_values=True):
-            fields_info.append(
-                {
-                    "name": k,
-                    "size_bytes": len(v.encode("utf-8")),
-                    "preview": cap_string_value(v, max_len=64),
-                }
-            )
+        parsed_fields = decode_form_urlencoded(text)
         kind = "form"
+
+    fields_info: list[dict[str, Any]] = []
+    for f in parsed_fields:
+        entry: dict[str, Any] = {
+            "name": f.name,
+            "size_bytes": f.raw_bytes,
+            "preview": cap_string_value(f.value, max_len=64),
+        }
+        if f.filename is not None:
+            entry["filename"] = f.filename
+        if f.content_type is not None:
+            entry["content_type"] = f.content_type
+        if f.decoded is not None:
+            entry["decoded_tag"] = format_decoded_tag(f.decoded)
+            entry["decoded"] = f.decoded.to_dict()
+        fields_info.append(entry)
 
     lines = [f"[{kind} skeleton | {len(fields_info)} fields | {raw_bytes:,} B]"]
     for item in fields_info:
@@ -811,8 +798,14 @@ def build_form_skeleton(
             extra += f" filename={item['filename']!r}"
         if item.get("content_type"):
             extra += f" ({item['content_type']})"
-        size_suffix = "" if item["preview"].endswith("B>") else f" ({item['size_bytes']}B)"
-        lines.append(f"  {item['name']}{extra}: {item['preview']}{size_suffix}")
+        if "decoded_tag" in item:
+            dec_text = str(item["decoded"].get("decoded_text", ""))
+            if len(dec_text) > 180:
+                dec_text = dec_text[:177] + "..."
+            lines.append(f"  {item['name']}{extra} {item['decoded_tag']}: {dec_text}")
+        else:
+            size_suffix = "" if item["preview"].endswith("B>") else f" ({item['size_bytes']}B)"
+            lines.append(f"  {item['name']}{extra}: {item['preview']}{size_suffix}")
 
     rendered = _fit_lines_preserving_ends(lines, max_bytes=max_bytes)
     return SkeletonResult(

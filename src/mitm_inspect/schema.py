@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mitm_inspect.errors import UsageError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_DDL = """
 CREATE TABLE meta (
@@ -152,6 +152,18 @@ class BodyRecord:
         return self.data.decode("utf-8", errors="replace")
 
 
+@dataclass(frozen=True)
+class ExtractedArtifact:
+    """One persisted row from the SQLite Index `extracted_artifacts` table."""
+
+    id: int
+    flow_id: int
+    side: str
+    kind: str  # "html_form" | "html_input" | "html_meta" | "js_state" | "js_redirect" | "decoded_blob"
+    locator: str
+    decoded_text: str
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create all Index tables and indexes on a fresh SQLite database."""
     conn.executescript(SCHEMA_DDL)
@@ -211,6 +223,38 @@ def read_body(conn: sqlite3.Connection, flow_id: int, side: str) -> BodyRecord |
     )
 
 
+def read_artifacts(
+    conn: sqlite3.Connection,
+    flow_id: int,
+    *,
+    side: str | None = None,
+    kinds: tuple[str, ...] | None = None,
+) -> list[ExtractedArtifact]:
+    """Load persisted `extracted_artifacts` rows for a Flow."""
+    sql = "SELECT id, flow_id, side, kind, locator, decoded_text FROM extracted_artifacts WHERE flow_id = ?"
+    params: list[object] = [flow_id]
+    if side is not None:
+        sql += " AND side = ?"
+        params.append(side)
+    if kinds:
+        placeholders = ",".join("?" for _ in kinds)
+        sql += f" AND kind IN ({placeholders})"
+        params.extend(kinds)
+    sql += " ORDER BY id ASC"
+    rows = conn.execute(sql, params).fetchall()
+    return [
+        ExtractedArtifact(
+            id=int(r["id"]),
+            flow_id=int(r["flow_id"]),
+            side=str(r["side"]),
+            kind=str(r["kind"]),
+            locator=str(r["locator"]),
+            decoded_text=str(r["decoded_text"]),
+        )
+        for r in rows
+    ]
+
+
 def parse_flow_id(raw: str) -> int:
     """Parse a CLI Flow ID (`154` or `#154`) into a positive 1-based integer."""
     cleaned = raw.strip()
@@ -230,6 +274,8 @@ def sanitize_str(value: str | bytes | None) -> str:
         return ""
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
+    if value.isascii():
+        return value
     try:
         value.encode("utf-8")
         return value
