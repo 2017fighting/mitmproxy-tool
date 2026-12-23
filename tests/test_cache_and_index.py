@@ -95,6 +95,7 @@ def test_index_sorts_chronologically_uses_pretty_host_and_sni(tmp_path: Path) ->
         assert rows[1]["pretty_url"] == "https://www.airarabia.com/en"
         assert rows[2]["path"] == "/api/book"
         assert rows[2]["query"] == "step=2"
+        assert rows[2]["req_size_raw"] == len(b'{"pnr":"ABC123"}')
         assert rows[2]["req_size_dec"] == len(b'{"pnr":"ABC123"}')
         assert rows[2]["resp_size_dec"] == len(b'{"ok":true}')
 

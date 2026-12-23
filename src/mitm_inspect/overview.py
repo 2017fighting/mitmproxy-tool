@@ -63,6 +63,8 @@ class TimelineEntry:
     collapsed_kind: str | None = None
     status_chain: tuple[int | None, ...] = ()
     resp_size_min: int | None = None
+    duplicate_of: int | None = None
+    error_category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,8 @@ class _FlowRow:
     is_noise: bool
     noise_reason: str | None
     fingerprint: str | None
+    request_fingerprint: str | None
+    error_category: str | None
     redirect_parent_id: int | None
     feature_tags: tuple[str, ...]
 
@@ -132,7 +136,20 @@ def _is_failure(row: _FlowRow) -> bool:
     return False
 
 
-def _single_entry(row: _FlowRow, base_ts: float, *, extra_tags: tuple[str, ...] = ()) -> TimelineEntry:
+def _row_error_category(row: _FlowRow) -> str | None:
+    """Return an error category only for transport ERR Flows, not HTTP 4xx/5xx."""
+    if row.error_msg is None:
+        return None
+    return row.error_category if row.error_category is not None else "unknown"
+
+
+def _single_entry(
+    row: _FlowRow,
+    base_ts: float,
+    *,
+    extra_tags: tuple[str, ...] = (),
+    duplicate_of: int | None = None,
+) -> TimelineEntry:
     tags = row.feature_tags
     if extra_tags:
         tag_list = list(tags)
@@ -155,6 +172,8 @@ def _single_entry(row: _FlowRow, base_ts: float, *, extra_tags: tuple[str, ...] 
         count=1,
         flow_ids=(row.id,),
         collapsed_kind=None,
+        duplicate_of=duplicate_of,
+        error_category=_row_error_category(row),
     )
 
 
@@ -177,9 +196,19 @@ def _collapse_group(
         min_sz = first.resp_size_dec
         max_sz = first.resp_size_dec
 
+    error_category = next(
+        (
+            _row_error_category(r)
+            for r in rows
+            if r.error_msg is not None
+        ),
+        None,
+    )
     tags = list(first.feature_tags)
     if collapsed_kind == "polling" and "polling" not in tags:
         tags.append("polling")
+    if collapsed_kind == "duplicate" and "repeat" not in tags:
+        tags.append("repeat")
 
     return TimelineEntry(
         id=first.id,
@@ -197,6 +226,8 @@ def _collapse_group(
         flow_ids=ids,
         collapsed_kind=collapsed_kind,
         resp_size_min=min_sz if min_sz != max_sz else None,
+        duplicate_of=first.id if collapsed_kind == "duplicate" else None,
+        error_category=error_category,
     )
 
 
@@ -283,6 +314,7 @@ def _collapse_redirect_chain(hops: list[_FlowRow], base_ts: float) -> TimelineEn
         flow_ids=tuple(h.id for h in hops),
         collapsed_kind="redirect",
         status_chain=tuple(h.status_code for h in hops),
+        error_category=_row_error_category(terminal),
     )
 
 
@@ -294,7 +326,24 @@ def _assemble_timeline(
     include_static: bool,
 ) -> tuple[list[TimelineEntry], dict[str, int]]:
     if show_all:
-        entries = [_single_entry(r, base_ts) for r in rows]
+        entries: list[TimelineEntry] = []
+        first_by_key: dict[str, int] = {}
+        for row in rows:
+            key = row.request_fingerprint or row.fingerprint
+            if key and row.flow_type == "http" and row.status_code is not None:
+                if key in first_by_key:
+                    original_id = first_by_key[key]
+                    entries.append(
+                        _single_entry(
+                            row,
+                            base_ts,
+                            extra_tags=(f"repeat of #{original_id}",),
+                            duplicate_of=original_id,
+                        )
+                    )
+                    continue
+                first_by_key[key] = row.id
+            entries.append(_single_entry(row, base_ts))
         return entries, {}
 
     noise_counts: dict[str, int] = defaultdict(int)
@@ -376,16 +425,17 @@ def _assemble_timeline(
     dup_groups: dict[str, list[_FlowRow]] = defaultdict(list)
     passthrough: list[_FlowRow] = []
     for row in remaining_active:
+        dup_key = row.request_fingerprint or row.fingerprint
         if (
             _is_failure(row)
             or row.id in retry_ids
             or row.flow_type != "http"
             or row.status_code is None
-            or not row.fingerprint
+            or not dup_key
         ):
             passthrough.append(row)
         else:
-            dup_groups[row.fingerprint].append(row)
+            dup_groups[dup_key].append(row)
 
     for row in passthrough:
         extra = ("retry",) if row.id in retry_ids else ()
@@ -459,7 +509,8 @@ def query_overview(conn: sqlite3.Connection, options: OverviewOptions) -> Overvi
         SELECT
             id, flow_type, ts_start, method, status_code, error_msg,
             pretty_host, path, query, req_size_dec, resp_size_dec,
-            is_noise, noise_reason, fingerprint, redirect_parent_id, feature_tags_json
+            is_noise, noise_reason, fingerprint, request_fingerprint, error_category,
+            redirect_parent_id, feature_tags_json
         FROM flows
         {where_sql}
         ORDER BY id ASC
@@ -483,6 +534,12 @@ def query_overview(conn: sqlite3.Connection, options: OverviewOptions) -> Overvi
             is_noise=bool(r["is_noise"]),
             noise_reason=str(r["noise_reason"]) if r["noise_reason"] is not None else None,
             fingerprint=str(r["fingerprint"]) if r["fingerprint"] is not None else None,
+            request_fingerprint=(
+                str(r["request_fingerprint"]) if r["request_fingerprint"] is not None else None
+            ),
+            error_category=(
+                str(r["error_category"]) if r["error_category"] is not None else None
+            ),
             redirect_parent_id=(
                 int(r["redirect_parent_id"]) if r["redirect_parent_id"] is not None else None
             ),
@@ -681,7 +738,9 @@ def overview_to_dict(report: OverviewReport) -> dict[str, Any]:
                 "method": e.method,
                 "status_code": e.status_code,
                 "status_chain": list(e.status_chain) if e.status_chain else None,
+                "duplicate_of": e.duplicate_of,
                 "error_msg": e.error_msg,
+                "error_category": e.error_category,
                 "host": e.host,
                 "path": e.path,
                 "req_size_dec": e.req_size_dec,

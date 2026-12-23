@@ -179,6 +179,7 @@ class FlowClassification:
     is_noise: bool = False
     noise_reason: str | None = None
     fingerprint: str | None = None
+    request_fingerprint: str | None = None
     redirect_parent_id: int | None = None
 
 
@@ -358,6 +359,24 @@ def _compute_fingerprint(item: FlowClassificationInput) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _compute_request_fingerprint(item: FlowClassificationInput) -> str:
+    """Hash method + URL (normalized query) + request body for repeat detection."""
+    norm_q = _normalize_query_for_fp(item.query)
+    req_h = _hash_body(item.req_body_bytes, item.req_content_type)
+    raw = "|".join(
+        [
+            item.flow_type,
+            item.scheme.lower(),
+            item.method.upper(),
+            item.pretty_host.lower(),
+            item.path,
+            norm_q,
+            req_h,
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _has_cache_buster_query(query: str) -> bool:
     if not query:
         return False
@@ -389,6 +408,7 @@ def classify_flows(items: list[FlowClassificationInput]) -> list[FlowClassificat
     for idx, item in enumerate(items):
         res = results[idx]
         res.fingerprint = _compute_fingerprint(item)
+        res.request_fingerprint = _compute_request_fingerprint(item)
 
         if item.flow_type in ("tcp", "other"):
             res.is_noise = True

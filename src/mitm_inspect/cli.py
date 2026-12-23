@@ -13,6 +13,7 @@ from typing import Any
 from mitm_inspect import __version__
 from mitm_inspect.cache import (
     clear_cache,
+    compute_capture_fingerprint,
     ensure_index,
     list_cache,
     resolve_cache_dir,
@@ -113,6 +114,71 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON to stdout.",
     )
 
+    # 1b. flows
+    p_flows = subparsers.add_parser(
+        "flows",
+        help="List and filter Flows by host, URL regex, method, status, and ID range.",
+    )
+    _add_shared_flags(p_flows, suppress_defaults=True)
+    p_flows.add_argument(
+        "file_pos",
+        nargs="?",
+        default=None,
+        metavar="CAPTURE",
+        help="Path to .mitm Capture file (or pass -f/--file or set MITM_FILE).",
+    )
+    p_flows.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        help="Include only Flows for this host (repeatable or comma-separated).",
+    )
+    p_flows.add_argument(
+        "--url-pattern",
+        dest="url_pattern",
+        default=None,
+        metavar="REGEX",
+        help="Only include Flows whose URL matches this regular expression.",
+    )
+    p_flows.add_argument(
+        "--method",
+        action="append",
+        default=[],
+        metavar="METHOD",
+        help="Only include Flows with this HTTP method (repeatable or comma-separated).",
+    )
+    p_flows.add_argument(
+        "--status",
+        action="append",
+        default=[],
+        metavar="CODE|Nxx|ERR",
+        help="Filter by status code (200), class (2xx/4xx), or ERR (repeatable or comma-separated).",
+    )
+    p_flows.add_argument(
+        "--since",
+        default=None,
+        metavar="ID",
+        help="Only include Flows with Flow ID >= ID.",
+    )
+    p_flows.add_argument(
+        "--until",
+        default=None,
+        metavar="ID",
+        help="Only include Flows with Flow ID <= ID.",
+    )
+    p_flows.add_argument(
+        "--all",
+        dest="show_all",
+        action="store_true",
+        help="Include Noise Flows (same default filtering as overview).",
+    )
+    p_flows.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output a JSON array of matching Flows to stdout.",
+    )
+
     # 2. show <file> <id>
     p_show = subparsers.add_parser(
         "show",
@@ -186,6 +252,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="List object keys or array indices at root or --path.",
     )
     p_body.add_argument(
+        "--schema",
+        dest="schema_view",
+        action="store_true",
+        help="Render a typed JSON schema tree (types, nullability, array variants, enums, samples).",
+    )
+    p_body.add_argument(
         "--html",
         action="store_true",
         help="Extract structured HTML forms, hidden inputs, JS state, and redirects (also works on HTML-in-JSON).",
@@ -208,14 +280,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON to stdout.",
     )
 
-    # 4. export <file> <id>
+    # 4. export <file> <id> | export <file> --flows/... --out-dir DIR
     p_export = subparsers.add_parser(
         "export",
-        help="Write a Flow's decoded raw body to disk (-o <path> or auto temp file).",
+        help="Write one Flow's decoded body, or bulk-export fixture Flows plus manifest.json.",
     )
     _add_shared_flags(p_export, suppress_defaults=True)
     p_export.add_argument(
         "pos1",
+        nargs="?",
+        default=None,
         metavar="CAPTURE_OR_ID",
         help="Capture file path (when followed by ID), or Flow ID when using -f or MITM_FILE.",
     )
@@ -224,13 +298,13 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default=None,
         metavar="ID",
-        help="Flow ID (e.g. 154 or #154).",
+        help="Flow ID for single-flow export (e.g. 154 or #154).",
     )
     p_export.add_argument(
         "--side",
-        choices=("req", "resp"),
-        default="resp",
-        help="Which body to export: req or resp (default: resp).",
+        choices=("req", "resp", "both"),
+        default=None,
+        help="Which body to export: req or resp (single default: resp; bulk default: both).",
     )
     p_export.add_argument(
         "-o",
@@ -238,13 +312,117 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="output_path",
         default=None,
         metavar="PATH",
-        help="Destination file path (default: auto-generated temp file).",
+        help="Destination file path for single-flow export (default: auto-generated temp file).",
+    )
+    p_export.add_argument(
+        "--flows",
+        action="append",
+        default=[],
+        metavar="IDS",
+        help="Bulk export comma-separated Flow IDs (e.g. 155,156,157,182 or range 155-157).",
+    )
+    p_export.add_argument(
+        "--url-pattern",
+        dest="url_pattern",
+        default=None,
+        metavar="REGEX",
+        help="Bulk export only Flows whose URL matches this regular expression.",
+    )
+    p_export.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="Bulk export only Flows for this host (repeatable or comma-separated).",
+    )
+    p_export.add_argument(
+        "--signal",
+        action="store_true",
+        help="Bulk export only Signal Flows (exclude Noise).",
+    )
+    p_export.add_argument(
+        "--out-dir",
+        dest="out_dir",
+        default=None,
+        metavar="DIR",
+        help="Destination directory for bulk export fixtures and manifest.json.",
+    )
+    p_export.add_argument(
+        "--max-bytes",
+        dest="max_bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Bulk export cap per side in decoded bytes (default: 1000000); larger bodies are skipped.",
     )
     p_export.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
         help="Output machine-readable JSON metadata to stdout.",
+    )
+
+    # 4b. diff <CAPTURE> <ID_A> <ID_B> | <CAPTURE_A> <ID_A> <CAPTURE_B> <ID_B>
+    p_diff = subparsers.add_parser(
+        "diff",
+        help="Compare two Flows' request wires (headers, cookies, query, body) with structural diff.",
+    )
+    _add_shared_flags(p_diff, suppress_defaults=True)
+    p_diff.add_argument(
+        "pos1",
+        nargs="?",
+        default=None,
+        metavar="CAPTURE_OR_ID_A",
+        help=(
+            "Capture path (3-arg same-capture), Capture A path (4-arg cross-capture), "
+            "or Flow ID A when -f/MITM_FILE supplies the capture (2-arg form)."
+        ),
+    )
+    p_diff.add_argument(
+        "pos2",
+        nargs="?",
+        default=None,
+        metavar="ID_OR_CAPTURE_B",
+        help=(
+            "Flow ID A (3/4-arg forms) or Flow ID B when -f/MITM_FILE supplies "
+            "the capture (2-arg form)."
+        ),
+    )
+    p_diff.add_argument(
+        "pos3",
+        nargs="?",
+        default=None,
+        metavar="ID_OR_CAPTURE_B",
+        help="Flow ID B (3-arg same-capture) or Capture B path (4-arg cross-capture).",
+    )
+    p_diff.add_argument(
+        "pos4",
+        nargs="?",
+        default=None,
+        metavar="ID_B",
+        help="Flow ID B (4-arg cross-capture form).",
+    )
+    p_diff.add_argument(
+        "--ignore-values",
+        action="append",
+        default=[],
+        metavar="FIELD",
+        help="Ignore value differences for FIELD (repeatable; e.g. transactionId, body.sessionId, query.pnr).",
+    )
+    p_diff.add_argument(
+        "--mask",
+        action="append",
+        nargs="?",
+        const="*",
+        default=[],
+        metavar="FIELD",
+        help="Mask FIELD value differences (repeatable); bare --mask masks auto-detected dynamic fields.",
+    )
+    p_diff.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON diff to stdout.",
     )
 
     # 5. cache <list|clear|rebuild>
@@ -255,8 +433,17 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_shared_flags(p_cache, suppress_defaults=True)
     cache_sub = p_cache.add_subparsers(dest="cache_action", metavar="ACTION")
 
-    p_cache_list = cache_sub.add_parser("list", help="List cached Indexes.")
+    p_cache_list = cache_sub.add_parser(
+        "list", help="List cached Indexes, or the Index for one Capture."
+    )
     _add_shared_flags(p_cache_list, suppress_defaults=True)
+    p_cache_list.add_argument(
+        "file_pos",
+        nargs="?",
+        default=None,
+        metavar="CAPTURE",
+        help="Only show the cached Index for this .mitm Capture (default: list all).",
+    )
     p_cache_list.add_argument("--json", dest="as_json", action="store_true")
 
     p_cache_clear = cache_sub.add_parser(
@@ -397,6 +584,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Include only cookies for this host (repeatable or comma-separated).",
     )
     p_cookies.add_argument(
+        "--flow",
+        dest="flow_range",
+        default=None,
+        metavar="A..B",
+        help="Chain-scoped cross-host cookie hop view for a Flow ID range (e.g. 155..200).",
+    )
+    p_cookies.add_argument(
+        "--host-chain",
+        action="append",
+        default=[],
+        metavar="HOSTS",
+        help="Chain-scoped view for a comma-separated cross-host chain (e.g. shop.test,pay.adyen.com).",
+    )
+    p_cookies.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -450,6 +651,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="Extract value from named URL query parameter on the Flow.",
     )
+    loc_group.add_argument(
+        "--all-fields",
+        dest="all_fields",
+        action="store_true",
+        help="Trace every non-constant leaf (JSON body fields, query params, cookies, custom headers) in one Flow.",
+    )
     p_trace.add_argument(
         "--side",
         choices=("req", "resp"),
@@ -461,6 +668,12 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="show_all",
         action="store_true",
         help="Include Noise consumers (telemetry, static assets, etc.) in the Consumers list.",
+    )
+    p_trace.add_argument(
+        "--max-bytes",
+        type=int,
+        default=4096,
+        help="Byte budget for the --all-fields provenance table (default: 4096).",
     )
     p_trace.add_argument(
         "--json",
@@ -584,6 +797,63 @@ def _handle_overview(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_flows(args: argparse.Namespace) -> int:
+    from mitm_inspect.flows import (
+        FlowsOptions,
+        format_flows_text,
+        flows_to_list,
+        query_flows,
+    )
+
+    capture_path = resolve_capture_path(
+        getattr(args, "file_pos", None),
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
+
+    since_id = parse_flow_id(args.since) if args.since is not None else None
+    until_id = parse_flow_id(args.until) if args.until is not None else None
+
+    methods: list[str] = []
+    for raw in args.method:
+        for part in raw.split(","):
+            cleaned = part.strip().upper()
+            if cleaned:
+                methods.append(cleaned)
+
+    statuses: list[str] = []
+    for raw in args.status:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                statuses.append(cleaned)
+
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+    options = FlowsOptions(
+        hosts=_parse_host_list(args.host),
+        url_pattern=args.url_pattern,
+        methods=tuple(methods),
+        statuses=tuple(statuses),
+        since=since_id,
+        until=until_id,
+        include_noise=bool(args.show_all),
+    )
+
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_flows(conn, options)
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(flows_to_list(report), ensure_ascii=False))
+    else:
+        print(format_flows_text(report, display_file=str(capture_path)))
+    return 0
+
+
 def _handle_show(args: argparse.Namespace) -> int:
     from mitm_inspect.inspect_flow import format_show_text, query_show, show_to_dict
 
@@ -630,6 +900,7 @@ def _handle_body(args: argparse.Namespace) -> int:
             keys_only=bool(args.keys),
             html_extract=bool(args.html),
             raw=bool(args.raw),
+            schema=bool(args.schema_view),
             max_bytes=int(args.max_bytes),
         )
     finally:
@@ -645,36 +916,194 @@ def _handle_body(args: argparse.Namespace) -> int:
 def _handle_export(args: argparse.Namespace) -> int:
     from mitm_inspect.inspect_flow import export_body
 
-    capture_path, flow_id = resolve_capture_and_flow_id(args)
+    bulk_flags = bool(
+        args.flows
+        or args.url_pattern is not None
+        or args.host
+        or args.signal
+        or args.out_dir is not None
+    )
+    is_bulk = args.pos2 is None and bulk_flags
+
+    if args.pos2 is not None and bulk_flags:
+        raise UsageError(
+            "Bulk export selectors (--flows/--url-pattern/--host/--signal/--out-dir) "
+            "cannot be combined with a single Flow ID."
+        )
+
+    if not is_bulk:
+        if args.pos1 is None:
+            raise UsageError(
+                "Missing CAPTURE/ID for single-flow export (or use --flows ... --out-dir DIR for bulk export)."
+            )
+        side = args.side or "resp"
+        if side == "both":
+            raise UsageError("--side both is only valid for bulk export (--flows/--host/...).")
+        capture_path, flow_id = resolve_capture_and_flow_id(args)
+        idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+        conn = open_db(idx.db_path, read_only=True)
+        try:
+            result = export_body(
+                conn,
+                flow_id,
+                side=side,
+                output_path=args.output_path,
+            )
+        finally:
+            conn.close()
+
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "flow_id": result.flow_id,
+                        "side": result.side,
+                        "path": str(result.path),
+                        "size_bytes": result.size_bytes,
+                        "content_type": result.content_type,
+                        "is_text": result.is_text,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(str(result.path))
+        return 0
+
+    from mitm_inspect.bulk_export import (
+        DEFAULT_BULK_MAX_BYTES,
+        BulkExportOptions,
+        format_bulk_export_text,
+        parse_flow_id_list,
+        query_bulk_export,
+    )
+
+    if args.out_dir is None:
+        raise UsageError("Bulk export requires --out-dir DIR.")
+    if args.url_pattern is not None:
+        import re
+
+        try:
+            re.compile(args.url_pattern)
+        except re.error as exc:
+            raise UsageError(f"Invalid --url-pattern regex: {exc}") from exc
+
+    capture_path = resolve_capture_path(
+        args.pos1,
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
 
+    max_bytes = DEFAULT_BULK_MAX_BYTES if args.max_bytes is None else int(args.max_bytes)
+    if max_bytes < 1:
+        raise UsageError("--max-bytes must be >= 1")
+
+    options = BulkExportOptions(
+        flows=parse_flow_id_list(args.flows),
+        hosts=_parse_host_list(args.host),
+        url_pattern=args.url_pattern,
+        signal=bool(args.signal),
+        side=args.side or "both",
+        out_dir=Path(args.out_dir),
+        max_bytes=max_bytes,
+    )
     conn = open_db(idx.db_path, read_only=True)
     try:
-        result = export_body(
-            conn,
-            flow_id,
-            side=args.side,
-            output_path=args.output_path,
-        )
+        bulk_result = query_bulk_export(conn, options)
     finally:
         conn.close()
 
     if args.as_json:
-        print(
-            json.dumps(
-                {
-                    "flow_id": result.flow_id,
-                    "side": result.side,
-                    "path": str(result.path),
-                    "size_bytes": result.size_bytes,
-                    "content_type": result.content_type,
-                    "is_text": result.is_text,
-                },
-                ensure_ascii=False,
-            )
-        )
+        print(json.dumps(bulk_result.manifest, ensure_ascii=False))
     else:
-        print(str(result.path))
+        print(format_bulk_export_text(bulk_result))
+    return 0
+
+
+def _handle_diff(args: argparse.Namespace) -> int:
+    from mitm_inspect.wire_diff import (
+        DiffOptions,
+        diff_to_dict,
+        format_diff_text,
+        query_diff,
+    )
+
+    raw_pos = [p for p in (args.pos1, args.pos2, args.pos3, args.pos4) if p is not None]
+    if len(raw_pos) == 4:
+        capture_a = Path(raw_pos[0]).expanduser()
+        id_a = parse_flow_id(raw_pos[1])
+        capture_b = Path(raw_pos[2]).expanduser()
+        id_b = parse_flow_id(raw_pos[3])
+    elif len(raw_pos) == 3:
+        capture_a = resolve_capture_path(
+            raw_pos[0],
+            getattr(args, "file_flag", None),
+            allow_env=True,
+            required=True,
+        )
+        assert capture_a is not None
+        capture_b = capture_a
+        id_a = parse_flow_id(raw_pos[1])
+        id_b = parse_flow_id(raw_pos[2])
+    elif len(raw_pos) == 2:
+        capture_a = resolve_capture_path(
+            None,
+            getattr(args, "file_flag", None),
+            allow_env=True,
+            required=True,
+        )
+        assert capture_a is not None
+        capture_b = capture_a
+        id_a = parse_flow_id(raw_pos[0])
+        id_b = parse_flow_id(raw_pos[1])
+    else:
+        raise UsageError(
+            "diff requires <ID_A> <ID_B> with -f/MITM_FILE, "
+            "<CAPTURE> <ID_A> <ID_B>, or <CAPTURE_A> <ID_A> <CAPTURE_B> <ID_B>."
+        )
+
+    same_capture = capture_a.resolve() == capture_b.resolve()
+    idx_a = _ensure_index_with_notice(capture_a, getattr(args, "cache_dir", None))
+    if capture_b.resolve() == capture_a.resolve():
+        idx_b = idx_a
+    else:
+        idx_b = _ensure_index_with_notice(capture_b, getattr(args, "cache_dir", None))
+
+    mask_values = list(args.mask or [])
+    mask_fields = tuple(v for v in mask_values if v != "*")
+    mask_all = any(v == "*" for v in mask_values)
+    options = DiffOptions(
+        ignore_values=tuple(args.ignore_values or ()),
+        mask_fields=mask_fields,
+        mask_all=mask_all,
+        same_capture=same_capture,
+    )
+
+    conn_a = open_db(idx_a.db_path, read_only=True)
+    conn_b = conn_a if idx_b.db_path == idx_a.db_path else open_db(idx_b.db_path, read_only=True)
+    try:
+        report = query_diff(
+            conn_a,
+            id_a,
+            conn_b,
+            id_b,
+            capture_a=str(capture_a),
+            capture_b=str(capture_b),
+            options=options,
+        )
+    finally:
+        if conn_b is not conn_a:
+            conn_b.close()
+        conn_a.close()
+
+    if args.as_json:
+        print(json.dumps(diff_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_diff_text(report))
     return 0
 
 
@@ -719,7 +1148,27 @@ def _handle_cache(args: argparse.Namespace) -> int:
     if action == "list":
         from mitm_inspect.overview import format_bytes
 
+        target = resolve_capture_path(
+            getattr(args, "file_pos", None),
+            getattr(args, "file_flag", None),
+            allow_env=False,
+            required=False,
+        )
         entries = list_cache(cache_dir)
+        if target is not None:
+            target_resolved = target.expanduser().resolve()
+            target_key: str | None = None
+            if target_resolved.is_file():
+                target_key = compute_capture_fingerprint(target_resolved).cache_key
+            entries = [
+                e
+                for e in entries
+                if (target_key is not None and e.cache_key == target_key)
+                or (
+                    e.meta is not None
+                    and Path(e.meta.source_path).expanduser().resolve() == target_resolved
+                )
+            ]
         if as_json:
             payload: dict[str, Any] = {
                 "cache_dir": str(cache_dir),
@@ -741,7 +1190,10 @@ def _handle_cache(args: argparse.Namespace) -> int:
             return 0
 
         if not entries:
-            print(f"Cache directory: {cache_dir} (empty)")
+            if target is not None:
+                print(f"Cache directory: {cache_dir} | no cached Index for {target}")
+            else:
+                print(f"Cache directory: {cache_dir} (empty)")
             return 0
 
         total_bytes = sum(e.index_size_bytes for e in entries)
@@ -892,7 +1344,42 @@ def _handle_cookies(args: argparse.Namespace) -> int:
     assert capture_path is not None
 
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
-    options = CookiesOptions(hosts=_parse_host_list(args.host))
+    host_chain = _parse_host_list(args.host_chain)
+    per_host = _parse_host_list(args.host)
+
+    if args.flow_range is not None or host_chain:
+        if host_chain and per_host:
+            raise UsageError("--host-chain cannot be combined with --host")
+        from mitm_inspect.cookies import (
+            CookieChainOptions,
+            cookie_chain_to_dict,
+            format_cookie_chain_text,
+            parse_flow_range,
+            query_cookie_chain,
+        )
+
+        flow_start: int | None = None
+        flow_end: int | None = None
+        if args.flow_range is not None:
+            flow_start, flow_end = parse_flow_range(args.flow_range)
+        chain_options = CookieChainOptions(
+            flow_start=flow_start,
+            flow_end=flow_end,
+            hosts=host_chain or per_host,
+            host_chain=host_chain,
+        )
+        conn = open_db(idx.db_path, read_only=True)
+        try:
+            chain_report = query_cookie_chain(conn, chain_options)
+        finally:
+            conn.close()
+        if args.as_json:
+            print(json.dumps(cookie_chain_to_dict(chain_report), ensure_ascii=False))
+        else:
+            print(format_cookie_chain_text(chain_report, display_file=str(capture_path)))
+        return 0
+
+    options = CookiesOptions(hosts=per_host)
 
     conn = open_db(idx.db_path, read_only=True)
     try:
@@ -918,6 +1405,37 @@ def _handle_trace(args: argparse.Namespace) -> int:
 
     capture_path, target = resolve_capture_and_pattern(args)
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+    if args.all_fields:
+        from mitm_inspect.trace import (
+            AllFieldsOptions,
+            format_trace_all_fields_json,
+            format_trace_all_fields_text,
+            query_trace_all_fields,
+        )
+
+        if args.max_bytes < 128:
+            raise UsageError("--max-bytes must be >= 128")
+        flow_id = parse_flow_id(target)
+        options = AllFieldsOptions(
+            side=args.side or "req",
+            max_bytes=int(args.max_bytes),
+        )
+        conn = open_db(idx.db_path, read_only=True)
+        try:
+            batch_report = query_trace_all_fields(
+                conn,
+                flow_id,
+                options=options,
+                display_file=str(capture_path),
+            )
+        finally:
+            conn.close()
+        if args.as_json:
+            print(format_trace_all_fields_json(batch_report))
+        else:
+            print(format_trace_all_fields_text(batch_report, display_file=str(capture_path)))
+        return 0
 
     locator: TraceLocator | None = None
     raw_value: str | None = None
@@ -982,12 +1500,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "overview":
             return _handle_overview(args)
+        if args.command == "flows":
+            return _handle_flows(args)
         if args.command == "show":
             return _handle_show(args)
         if args.command == "body":
             return _handle_body(args)
         if args.command == "export":
             return _handle_export(args)
+        if args.command == "diff":
+            return _handle_diff(args)
         if args.command == "cache":
             return _handle_cache(args)
         if args.command == "ws":

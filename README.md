@@ -47,15 +47,26 @@ mitm-inspect overview
 # 2. Map Server Set-Cookie, JS-written, and pre-existing cookies
 mitm-inspect cookies --host api.example.com
 
+# Cross-host redirect/3DS cookie hop chain
+mitm-inspect cookies --flow 155..200
+mitm-inspect cookies --host-chain shop.example.com,pay.adyen.com
+
 # 3. Inspect a Flow's headers and budget-safe JSON/form/HTML Skeleton
 mitm-inspect show #42
 
 # 4. Trace dynamic token, cookie, header, query, or structured-blob provenance
 mitm-inspect trace #42 --header x-csrf-token
+mitm-inspect trace #42 --all-fields
 
 # 5. Drill a JSON path or extract HTML forms/JS state
 mitm-inspect body #42 --path .data.items[0]
+mitm-inspect body #42 --schema
 mitm-inspect body #43 --html
+
+# 6. Diff two Flows' request wires and bulk-export fixtures for offline tests
+mitm-inspect diff #42 #43 --ignore-values sessionId
+mitm-inspect diff cap-a.mitm #155 cap-b.mitm #155 --json
+mitm-inspect export --flows 155,156,157,182 --side both --out-dir fixtures/
 ```
 
 Run `mitm-inspect <command> --help` for the complete option list of any subcommand.
@@ -66,15 +77,17 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 
 | Command | Arguments & Verified Flags | Purpose |
 | --- | --- | --- |
-| `overview` | `[CAPTURE]` `--host` `--exclude-host` `--all` `--include-static` `--limit` `--offset` `--json` | Full Host Summary Table and compact chronological Signal timeline (80-row default cap) |
-| `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints |
-| `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, extract HTML/3DS forms & JS state, or output raw decoded bodies |
+| `overview` | `[CAPTURE]` `--host` `--exclude-host` `--all` `--include-static` `--limit` `--offset` `--json` | Full Host Summary Table and compact chronological Signal timeline (80-row default cap); repeated request bodies collapse as `×N [#a..#b]` with `[repeat]` and expose `duplicate_of`; `--json` adds derivable `error_category` for transport ERR Flows (`tcp_reset`/`timeout`/`tls`/`dns`/`unknown`) and emits `null` for plain HTTP 4xx/5xx responses |
+| `flows` | `[CAPTURE]` `--host` `--url-pattern REGEX` `--method` `--status CODE\|Nxx\|ERR` `--since ID` `--until ID` `--all` `--json` | Filter Flows directly by host, URL regex, method, status/ERR, and Flow ID range; default Noise filtering matches `overview` |
+| `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints; transport ERR Flows (`error_msg`) include full error string, elapsed, byte counts, connection/TLS metadata, and error category with explicit missing-detail notes (plain HTTP 4xx/5xx responses emit neither `ERROR DETAIL` nor a category) |
+| `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--schema` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, render a typed JSON schema tree (`--schema`: types, nullability, heterogeneous array variants grouped by discriminator/key-set with counts over every array element (no sampling), required/optional fields, truncated samples, low-cardinality string enums; budget-safe downgrade + hints), extract HTML/3DS forms & JS state, or output raw decoded bodies |
 | `search` | `<CAPTURE> <PATTERN>` `--host` `--side req\|resp` `--all` `--limit` `--regex`/`-E` `--case-sensitive` `--json` | Fast SQLite FTS5 and regex search across URLs, headers, bodies, WebSocket frames, and decoded artifacts |
-| `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME)` `--side req\|resp` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers |
-| `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |
+| `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME \| <ID> --all-fields)` `--side req\|resp` `--max-bytes` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers; container `--field` paths report child paths and missing paths list top-level keys; `--all-fields` batches every non-constant leaf (JSON body fields, request query params, named cookies, custom headers) into one budget-safe table (`--side` defaults to `req`, `--max-bytes` default 4096) showing origin or `pre-existing` / `static JS`; `--side resp` excludes request query params, and `--json` also honors `--max-bytes` via value truncation (`value_truncated`), item omission (`omitted_by_budget`), `truncated: true`, and hints |
+| `cookies` | `[CAPTURE]` `--host` `--flow A..B` `--host-chain HOSTA,HOSTB` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing); `--flow`/`--host-chain` switch to a chronological cross-host hop view showing cookies set/sent per hop, `Domain`/`Path`/`SameSite`/`Partitioned` constraints, JS-written origins, cross-host carried cookies, and third-party restriction notes (Noise hops hidden unless in range count) |
 | `ws` | `<CAPTURE> <ID>` `--all-frames` `--limit` `--offset` `--json` | Inspect WebSocket frames with repeated heartbeat collapsing (`×N`) and text/JSON/SignalR decoding |
-| `export` | `<CAPTURE> <ID>` `--side req\|resp` `-o/--output PATH` `--json` | Write a Flow's decoded raw body to disk (`-o` or auto temp file) |
-| `cache` | `<list \| clear [CAPTURE] \| rebuild [CAPTURE]>` `--cache-dir` `--json` | Inspect, clear, or force-rebuild cached SQLite Indexes |
+| `export` | single: `<CAPTURE> <ID>` `--side req\|resp` `-o/--output PATH` `--json`; bulk: `<CAPTURE>` `--flows IDS`\|`--url-pattern REGEX`\|`--host H` `--signal` `--side req\|resp\|both` `--out-dir DIR` `--max-bytes N` `--json` | Single-flow export writes the decoded raw body (`-o` or auto temp file). Bulk mode writes `000155_req.json`/`000155_resp.json` (`.json`/`.html`/`.txt` for text, `.bin` for binary) plus `manifest.json` with Flow ID, timestamp offset, method, URL, status, content-type, encoding tag, decoded and raw wire sizes (gzip requests report compressed wire `raw_size`), and extracted artifact summaries; decoded bodies larger than `--max-bytes` (default `1000000`) are skipped rather than written, and `--signal` restricts to non-Noise Flows |
+| `diff` | `<CAPTURE> <ID_A> <ID_B>`, `-f/MITM_FILE <ID_A> <ID_B>` (same capture), or `<CAPTURE_A> <ID_A> <CAPTURE_B> <ID_B>` `--ignore-values FIELD` (repeatable) `--mask [FIELD]` `--json` | Per-section request-wire compare (headers / cookies / query / body) with structural awareness: missing/extra keys, type changes, array length changes, key-order changes, and encoding-assumption mismatches (e.g. padded vs unpadded Base64url with the same decoded payload). Same-capture diffs normalize dynamic values (tokens/IDs/timestamps) and highlight semantic changes such as status, error message, and form fields; `--ignore-values` suppresses named value diffs and bare `--mask` masks auto-detected dynamic fields |
+| `cache` | `<list [CAPTURE] \| clear [CAPTURE] \| rebuild [CAPTURE]>` `--cache-dir` `--json` | Inspect, clear, or force-rebuild cached SQLite Indexes; `list CAPTURE` (or `-f`) shows only that Capture's entry |
 
 ## Agent Skill registration
 

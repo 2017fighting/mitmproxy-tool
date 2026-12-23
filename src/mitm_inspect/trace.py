@@ -158,6 +158,58 @@ class TraceReport:
     target_locator_name: str | None = None
 
 
+DEFAULT_ALL_FIELDS_MAX_BYTES = 4096
+ALL_FIELDS_MAX_DEPTH = 5
+_MAX_ARRAY_ELEMENT_LEAVES = 64
+_TRIVIAL_TRACE_VALUES = frozenset(
+    {"true", "false", "null", "none", "undefined", "yes", "no", "ok"}
+)
+
+
+@dataclass(frozen=True)
+class AllFieldsOptions:
+    """Options for batch `trace --all-fields` provenance."""
+
+    side: str = "req"
+    max_bytes: int = DEFAULT_ALL_FIELDS_MAX_BYTES
+    max_depth: int = ALL_FIELDS_MAX_DEPTH
+
+
+@dataclass(frozen=True)
+class BatchTraceItem:
+    """One traced non-constant leaf from a Flow."""
+
+    kind: str  # "field" | "query" | "cookie" | "header"
+    locator: str
+    value: str
+    value_bytes: int
+    value_encoding_tag: str | None
+    report: TraceReport
+
+
+@dataclass(frozen=True)
+class TraceAllFieldsReport:
+    """Structured result of `mitm-inspect trace <ID> --all-fields`."""
+
+    flow_id: int
+    side: str
+    max_bytes: int
+    max_depth: int
+    items: tuple[BatchTraceItem, ...]
+    omitted_by_budget: int
+    omitted_by_depth: int
+    omitted_elements: int
+    hints: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _FieldCandidate:
+    kind: str
+    locator: str
+    value: str
+    source: str
+
+
 @dataclass(frozen=True)
 class _FlowMeta:
     id: int
@@ -1502,6 +1554,111 @@ def _extract_field_from_side(
     return None
 
 
+def _normalize_field_expr(expr: str) -> str:
+    cleaned = expr.strip()
+    if not cleaned:
+        return cleaned
+    return cleaned if cleaned.startswith((".", "[")) else f".{cleaned}"
+
+
+def _format_child_path(base: str, key: str) -> str:
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", key):
+        return f"{base}.{key}"
+    return f"{base}[{key!r}]"
+
+
+def _diagnose_field_on_side(
+    conn: sqlite3.Connection,
+    meta: _FlowMeta,
+    side: str,
+    field_expr: str,
+) -> dict[str, Any] | None:
+    """Explain why `field_expr` did not extract a scalar from `side`.
+
+    Returns a container diagnostic when the path resolves to a dict/list, or a
+    `missing` diagnostic carrying available top-level keys/indices otherwise.
+    """
+    ct = ((meta.req_content_type if side == "req" else meta.resp_content_type) or "").lower()
+    body = read_body(conn, meta.id, side)
+    if body is None or not body.is_text:
+        return None
+
+    text = body.text()
+    stripped = text.lstrip()
+    top_level: list[str] = []
+    top_kind: str | None = None
+    if "json" in ct or stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if parsed is not None:
+            if isinstance(parsed, dict):
+                top_kind = "object"
+                top_level = [str(k) for k in parsed.keys()]
+            elif isinstance(parsed, list):
+                top_kind = "array"
+                top_level = [f"[{i}]" for i in range(min(len(parsed), 20))]
+            try:
+                val = _resolve_with_autodecode(parsed, field_expr)
+            except PathResolutionError:
+                val = None
+            if isinstance(val, (dict, list)):
+                base = _normalize_field_expr(field_expr)
+                if isinstance(val, dict):
+                    keys = [str(k) for k in val.keys()]
+                    children = [_format_child_path(base, k) for k in keys]
+                    return {
+                        "kind": "container",
+                        "side": side,
+                        "container_kind": "object",
+                        "path": base,
+                        "children": children,
+                        "total": len(keys),
+                    }
+                children = [f"{base}[{i}]" for i in range(len(val))]
+                return {
+                    "kind": "container",
+                    "side": side,
+                    "container_kind": "array",
+                    "path": base,
+                    "children": children,
+                    "total": len(val),
+                }
+            if top_level:
+                return {
+                    "kind": "missing",
+                    "side": side,
+                    "top_kind": top_kind,
+                    "top_level": top_level,
+                }
+
+    if "x-www-form-urlencoded" in ct or (
+        side == "req" and "=" in text and not stripped.startswith(("{", "[", "<"))
+    ):
+        names = [f.name for f in decode_form_urlencoded(text)]
+        if names:
+            return {
+                "kind": "missing",
+                "side": side,
+                "top_kind": "form fields",
+                "top_level": names,
+            }
+
+    if "multipart/form-data" in ct:
+        mf = decode_multipart_bytes(body.data, ct)
+        names = [f.name for f in mf]
+        if names:
+            return {
+                "kind": "missing",
+                "side": side,
+                "top_kind": "multipart fields",
+                "top_level": names,
+            }
+
+    return None
+
+
 def _extract_locator_target(
     conn: sqlite3.Connection,
     locator: TraceLocator,
@@ -1587,14 +1744,52 @@ def _extract_locator_target(
 
     if locator.kind == "field":
         sides_to_try = [locator.side] if locator.side else ["req", "resp"]
+        container_diag: dict[str, Any] | None = None
+        missing_diags: list[dict[str, Any]] = []
         for s in sides_to_try:
             extracted = _extract_field_from_side(conn, meta, s, locator.name)
             if extracted is not None:
                 val, label, blob = extracted
                 return val, s, label, blob
+            diag = _diagnose_field_on_side(conn, meta, s, locator.name)
+            if diag is None:
+                continue
+            if diag["kind"] == "container" and container_diag is None:
+                container_diag = diag
+            elif diag["kind"] == "missing":
+                missing_diags.append(diag)
+        if container_diag is not None:
+            path = container_diag["path"]
+            kind_label = container_diag["container_kind"]
+            total = int(container_diag["total"])
+            children = list(container_diag["children"])
+            shown = children[:12]
+            suffix = f" (+{total - len(shown)} more)" if total > len(shown) else ""
+            side = container_diag["side"]
+            child_text = ", ".join(shown) if shown else "(no children)"
+            raise UsageError(
+                f"Field {locator.name!r} on Flow #{meta.id} resolves to a container "
+                f"({kind_label} with {total} {'key' if kind_label == 'object' else 'item'}"
+                f"{'' if total == 1 else 's'}), not a scalar value. Child paths: "
+                f"{child_text}{suffix}. Use 'mitm-inspect body <CAPTURE> #{meta.id} "
+                f"--side {side} --keys --path {path}' to list all children, or pass one "
+                f"of the child paths to trace --field."
+            )
+        hint_parts: list[str] = []
+        for diag in missing_diags:
+            kind = diag.get("top_kind") or "keys"
+            vals = list(diag.get("top_level") or [])
+            shown = vals[:20]
+            more = f", ... (+{len(vals) - len(shown)} more)" if len(vals) > len(shown) else ""
+            hint_parts.append(
+                f"Available top-level {kind} on {diag['side']}: "
+                f"[{', '.join(repr(v) for v in shown)}{more}]"
+            )
+        hint = (" " + " ".join(hint_parts)) if hint_parts else ""
         raise UsageError(
             f"Field {locator.name!r} not found on Flow #{meta.id} "
-            f"({meta.method} {meta.host}{meta.path})."
+            f"({meta.method} {meta.host}{meta.path}).{hint} "
+            f"Use 'mitm-inspect body <CAPTURE> #{meta.id} --keys' to inspect the body shape."
         )
 
     raise UsageError(f"Unsupported trace locator kind: {locator.kind!r}")
@@ -2071,3 +2266,580 @@ def trace_to_dict(report: TraceReport) -> dict[str, Any]:
             for st in report.sub_traces
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Batch provenance (`trace <ID> --all-fields`)
+# ---------------------------------------------------------------------------
+
+
+def _is_non_constant_value(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return False
+        if stripped.lower() in _TRIVIAL_TRACE_VALUES:
+            return False
+        return True
+    return isinstance(value, (int, float))
+
+
+def _collect_json_field_candidates(
+    value: Any,
+    *,
+    path: str,
+    depth: int,
+    max_depth: int,
+    side: str,
+    flow_id: int,
+    max_fields: int,
+    out: list[_FieldCandidate],
+    counters: dict[str, int],
+) -> None:
+    if isinstance(value, dict):
+        if depth >= max_depth and value:
+            counters["depth"] += 1
+            return
+        for k, v in value.items():
+            child_path = _format_child_path(path, str(k))
+            _collect_json_field_candidates(
+                v,
+                path=child_path,
+                depth=depth + 1,
+                max_depth=max_depth,
+                side=side,
+                flow_id=flow_id,
+                max_fields=max_fields,
+                out=out,
+                counters=counters,
+            )
+        return
+    if isinstance(value, list):
+        if depth >= max_depth and value:
+            counters["depth"] += 1
+            return
+        shown = value[:_MAX_ARRAY_ELEMENT_LEAVES]
+        if len(value) > len(shown):
+            counters["elements"] += len(value) - len(shown)
+        for idx, item in enumerate(shown):
+            _collect_json_field_candidates(
+                item,
+                path=f"{path}[{idx}]",
+                depth=depth + 1,
+                max_depth=max_depth,
+                side=side,
+                flow_id=flow_id,
+                max_fields=max_fields,
+                out=out,
+                counters=counters,
+            )
+        return
+    if not _is_non_constant_value(value):
+        return
+    if len(out) >= max_fields:
+        counters["budget"] += 1
+        return
+    val_str = str(value)
+    out.append(
+        _FieldCandidate(
+            kind="field",
+            locator=path,
+            value=val_str,
+            source=f"#{flow_id} {side}.json {path}",
+        )
+    )
+
+
+def _collect_all_field_candidates(
+    conn: sqlite3.Connection,
+    meta: _FlowMeta,
+    *,
+    side: str,
+    flow_id: int,
+    max_fields: int,
+    max_depth: int,
+) -> tuple[list[_FieldCandidate], dict[str, int]]:
+    from mitm_inspect.inspect_flow import _is_boilerplate_header
+
+    out: list[_FieldCandidate] = []
+    counters = {"budget": 0, "depth": 0, "elements": 0}
+
+    # 1. JSON body leaves (request or response).
+    body = read_body(conn, flow_id, side)
+    if body is not None and body.is_text:
+        ct = ((meta.req_content_type if side == "req" else meta.resp_content_type) or "").lower()
+        text = body.text()
+        stripped = text.lstrip()
+        if "json" in ct or stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(text)
+            except (json.JSONDecodeError, ValueError):
+                parsed = None
+            if parsed is not None:
+                _collect_json_field_candidates(
+                    parsed,
+                    path="",
+                    depth=0,
+                    max_depth=max_depth,
+                    side=side,
+                    flow_id=flow_id,
+                    max_fields=max_fields,
+                    out=out,
+                    counters=counters,
+                )
+
+    def _append(kind: str, locator: str, value: str, source: str) -> None:
+        if not _is_non_constant_value(value):
+            return
+        if len(out) >= max_fields:
+            counters["budget"] += 1
+            return
+        out.append(_FieldCandidate(kind=kind, locator=locator, value=value, source=source))
+
+    # 2. Query parameters (request-side wire only).
+    if side == "req":
+        for qname, qval in parse_qsl(meta.query, keep_blank_values=False):
+            qchannel = "ws.upgrade.query" if meta.flow_type == "ws" else "req.query"
+            _append("query", qname, qval, f"#{flow_id} {qchannel} {qname}")
+
+    # 3. Named cookies on the requested side.
+    cookie_event = "set_cookie" if side == "resp" else "sent"
+    c_rows = conn.execute(
+        "SELECT name, value FROM cookies WHERE flow_id = ? AND event_type = ? ORDER BY rowid",
+        (flow_id, cookie_event),
+    ).fetchall()
+    for r in c_rows:
+        cname = str(r["name"])
+        cval = str(r["value"])
+        if side == "resp":
+            cchannel = "resp.set_cookie"
+        else:
+            cchannel = "ws.upgrade.cookie" if meta.flow_type == "ws" else "req.cookie"
+        _append("cookie", cname, cval, f"#{flow_id} {cchannel} {cname}")
+
+    # 4. Custom headers (skip boilerplate, structural, and cookie headers).
+    h_rows = conn.execute(
+        "SELECT name, value FROM headers WHERE flow_id = ? AND side = ? ORDER BY rowid",
+        (flow_id, side),
+    ).fetchall()
+    for r in h_rows:
+        hname = str(r["name"])
+        hl = hname.lower()
+        if hl in ("cookie", "set-cookie", "content-type") or _is_boilerplate_header(side, hname):
+            continue
+        hval = str(r["value"]).strip()
+        label = f"#{flow_id} {side}.header {hname}"
+        for pref in _AUTH_PREFIXES:
+            if hval.lower().startswith(pref):
+                scheme = hval[: len(pref) - 1]
+                hval = hval[len(pref) :].strip()
+                label = f"{label} ({scheme})"
+                break
+        _append("header", hname, hval, label)
+
+    return out, counters
+
+
+def _batch_origin_label(report: TraceReport) -> str:
+    origin = report.origin
+    occ = origin.occurrence
+    if occ is None:
+        return "pre-existing"
+    tag = f" {occ.encoding_tag}" if occ.encoding_tag else ""
+    if origin.status == "signal":
+        return f"#{occ.flow_id} {occ.channel} {occ.field_path}{tag}"
+    if occ.is_noise:
+        ct = (occ.resp_content_type or "").lower()
+        is_js = "javascript" in ct or occ.path.lower().endswith(".js")
+        if occ.noise_reason == "static" and is_js:
+            prefix = "static JS"
+        elif occ.noise_reason == "static":
+            prefix = "static asset"
+        else:
+            prefix = f"noise:{occ.noise_reason or 'noise'}"
+    else:
+        prefix = "later flow"
+    return f"{prefix} #{occ.flow_id} {occ.channel} {occ.field_path}{tag}"
+
+
+def _batch_hop_chain(report: TraceReport) -> str:
+    if report.hops:
+        entries: list[list[Any]] = []
+        for h in report.hops:
+            if entries and entries[-1][0] == h.flow_id:
+                if h.encoding_tag and not entries[-1][1]:
+                    entries[-1][1] = h.encoding_tag
+                continue
+            entries.append([h.flow_id, h.encoding_tag])
+        return " -> ".join(
+            f"#{fid}[{tag}]" if tag else f"#{fid}" for fid, tag in entries
+        )
+    occ = report.origin.occurrence
+    if occ is not None and occ.encoding_tag:
+        return f"#{occ.flow_id}[{occ.encoding_tag}]"
+    return "-"
+
+
+def query_trace_all_fields(
+    conn: sqlite3.Connection,
+    flow_id: int,
+    *,
+    options: AllFieldsOptions | None = None,
+    display_file: str | None = None,
+) -> TraceAllFieldsReport:
+    """Trace provenance for every non-constant leaf of one Flow."""
+    opts = options or AllFieldsOptions()
+    if opts.side not in ("req", "resp"):
+        raise UsageError("--side must be req or resp")
+    if opts.max_bytes < 128:
+        raise UsageError("--max-bytes must be >= 128")
+    meta = _load_flow_meta(conn, flow_id)
+    # Derive a deterministic field cap from the byte budget; text rendering further
+    # stops when rows would exceed the budget.
+    max_fields = max(8, opts.max_bytes // 72)
+    candidates, counters = _collect_all_field_candidates(
+        conn,
+        meta,
+        side=opts.side,
+        flow_id=flow_id,
+        max_fields=max_fields,
+        max_depth=opts.max_depth,
+    )
+
+    report_cache: dict[str, TraceReport] = {}
+    items: list[BatchTraceItem] = []
+    trace_opts = TraceOptions(include_noise_consumers=False)
+    for cand in candidates:
+        report = report_cache.get(cand.value)
+        if report is None:
+            blob = decode_value(cand.value)
+            report = _trace_single_value(
+                conn,
+                cand.value,
+                query_mode="batch",
+                target_flow_id=flow_id,
+                target_side=opts.side,
+                target_locator=cand.source,
+                decoded_blob=blob,
+                options=trace_opts,
+                allow_unpack=False,
+            )
+            report_cache[cand.value] = report
+        items.append(
+            BatchTraceItem(
+                kind=cand.kind,
+                locator=cand.locator,
+                value=cand.value,
+                value_bytes=len(cand.value.encode("utf-8")),
+                value_encoding_tag=report.value_encoding_tag,
+                report=report,
+            )
+        )
+
+    hints: list[str] = []
+    if display_file is not None:
+        base = f"mitm-inspect trace {shlex.quote(display_file)} #{flow_id} --all-fields"
+        side_flag = f" --side {opts.side}" if opts.side != "req" else ""
+        if counters["budget"] > 0 or counters["depth"] > 0 or counters["elements"] > 0:
+            bigger = min(max(opts.max_bytes * 4, opts.max_bytes + 512), 65536)
+            hints.append(f"{base}{side_flag} --max-bytes {bigger}")
+            hints.append(f"{base}{side_flag} --json")
+        hints.append(f"mitm-inspect trace {shlex.quote(display_file)} #{flow_id} --all-fields{side_flag} --json")
+
+    return TraceAllFieldsReport(
+        flow_id=flow_id,
+        side=opts.side,
+        max_bytes=opts.max_bytes,
+        max_depth=opts.max_depth,
+        items=tuple(items),
+        omitted_by_budget=counters["budget"],
+        omitted_by_depth=counters["depth"],
+        omitted_elements=counters["elements"],
+        hints=tuple(dict.fromkeys(hints)),
+    )
+
+
+def _truncate_cell(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    return text[: max_len - 3] + "..."
+
+
+def _format_batch_row(item: BatchTraceItem) -> str:
+    loc = f"{item.kind} {item.locator}"
+    value_disp = _short_val_display(item.value, max_len=32)
+    enc = item.value_encoding_tag or ""
+    value_cell = f"{value_disp} {enc}".strip() if enc else value_disp
+    return (
+        f"{_truncate_cell(loc, 44)} | "
+        f"{_truncate_cell(value_cell, 36)} | "
+        f"{_truncate_cell(_batch_origin_label(item.report), 56)} | "
+        f"{_truncate_cell(_batch_hop_chain(item.report), 48)}"
+    )
+
+
+def format_trace_all_fields_text(report: TraceAllFieldsReport, *, display_file: str) -> str:
+    """Render batch provenance as a compact budget-safe table."""
+    title = (
+        f"All-field Provenance: Flow #{report.flow_id} {report.side.upper()} "
+        f"({len(report.items)} non-constant leaf(s))"
+    )
+    lines = [title]
+    if not report.items:
+        lines.append("(no non-constant leaves found)")
+        if report.omitted_by_depth:
+            lines.append(f"Depth limit ({report.max_depth}) omitted {report.omitted_by_depth} nested container(s).")
+        return "\n".join(lines)
+
+    column_header = "LOCATOR | VALUE | ORIGIN | HOP CHAIN"
+    separator = "-" * min(len(column_header), 120)
+    body_lines = [column_header, separator]
+
+    notes: list[str] = []
+    if report.omitted_by_budget:
+        notes.append(
+            f"... (+{report.omitted_by_budget} leaf(s) omitted by field budget; raise --max-bytes or use --json)"
+        )
+    if report.omitted_by_depth:
+        notes.append(
+            f"... ({report.omitted_by_depth} nested container(s) omitted beyond depth {report.max_depth}; "
+            "trace a child path directly with --field)"
+        )
+    if report.omitted_elements:
+        notes.append(
+            f"... ({report.omitted_elements} large-array element(s) omitted after first {_MAX_ARRAY_ELEMENT_LEAVES})"
+        )
+
+    all_rows = [_format_batch_row(item) for item in report.items]
+    # Leave one byte for the CLI's trailing newline so stdout stays within --max-bytes.
+    budget = max(0, report.max_bytes - 1)
+    # Reserve room for header, column header, notes, truncation marker and hints.
+    hint_lines = [f"NEXT: {h}" for h in report.hints]
+    truncated_rows = 0
+    chosen_rows: list[str] = []
+
+    def _render_parts(rows: list[str], extra_note: str | None) -> list[str]:
+        parts = [title, *body_lines, *rows]
+        if extra_note:
+            parts.append(extra_note)
+        parts.extend(notes)
+        if hint_lines and (extra_note or notes or report.hints):
+            # Only show hints when budget pressure exists or a field cap fired.
+            if extra_note or notes or report.omitted_by_budget or report.omitted_by_depth:
+                parts.extend(hint_lines)
+        return parts
+
+    for row in all_rows:
+        candidate_rows = chosen_rows + [row]
+        remaining = len(all_rows) - len(candidate_rows)
+        extra = (
+            f"... (+{remaining} more leaf(s) truncated to fit --max-bytes; use --json or raise --max-bytes)"
+            if remaining > 0
+            else None
+        )
+        rendered = "\n".join(_render_parts(candidate_rows, extra))
+        if len(rendered.encode("utf-8")) <= budget or not chosen_rows:
+            chosen_rows = candidate_rows
+            if len(rendered.encode("utf-8")) > budget:
+                # Even the first row exceeds a very small budget: clip it to fit.
+                prefix = "\n".join(_render_parts([], extra))
+                room = max(0, budget - len(prefix.encode("utf-8")) - 1)
+                if room > 0:
+                    chosen_rows = [row.encode("utf-8")[:room].decode("utf-8", errors="ignore")]
+                break
+        else:
+            truncated_rows = remaining + 1
+            break
+
+    if truncated_rows == 0:
+        truncated_rows = len(all_rows) - len(chosen_rows)
+    extra_note: str | None = None
+    if truncated_rows > 0:
+        extra_note = (
+            f"... (+{truncated_rows} more leaf(s) truncated to fit --max-bytes; "
+            "use --json or raise --max-bytes)"
+        )
+    lines = _render_parts(chosen_rows, extra_note)
+    text = "\n".join(lines)
+    if len(text.encode("utf-8")) > budget:
+        encoded = text.encode("utf-8")[: max(0, budget - 3)]
+        text = encoded.decode("utf-8", errors="ignore") + "..."
+    return text
+
+
+def _batch_origin_to_dict(origin: OriginInfo) -> dict[str, Any]:
+    return {
+        "status": origin.status,
+        "provenance_tag": origin.provenance_tag,
+        "duplicate_set_cookie_count": origin.duplicate_set_cookie_count,
+        "set_cookie_last_flow_id": origin.set_cookie_last_flow_id,
+        "occurrence": _occ_to_dict(origin.occurrence),
+    }
+
+
+def trace_all_fields_to_dict(report: TraceAllFieldsReport) -> dict[str, Any]:
+    """Serialize batch provenance into a stable JSON-ready dictionary."""
+    items_out: list[dict[str, Any]] = []
+    for item in report.items:
+        rep = item.report
+        items_out.append(
+            {
+                "kind": item.kind,
+                "locator": item.locator,
+                "value": item.value,
+                "value_bytes": item.value_bytes,
+                "value_encoding_tag": item.value_encoding_tag,
+                "origin": _batch_origin_to_dict(rep.origin),
+                "origin_label": _batch_origin_label(rep),
+                "hop_chain": _batch_hop_chain(rep),
+                "hops": [
+                    {
+                        "flow_id": h.flow_id,
+                        "role": h.role,
+                        "channel": h.channel,
+                        "field_path": h.field_path,
+                        "encoding_tag": h.encoding_tag,
+                        "host": h.host,
+                        "path": h.path,
+                        "method": h.method,
+                        "note": h.note,
+                    }
+                    for h in rep.hops
+                ],
+            }
+        )
+    return {
+        "flow_id": report.flow_id,
+        "side": report.side,
+        "max_bytes": report.max_bytes,
+        "max_depth": report.max_depth,
+        "items": items_out,
+        "omitted_by_budget": report.omitted_by_budget,
+        "omitted_by_depth": report.omitted_by_depth,
+        "omitted_elements": report.omitted_elements,
+        "hints": list(report.hints),
+    }
+
+def _json_utf8_bytes(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _bounded_value_bytes(value: str, limit_bytes: int) -> str:
+    raw = value.encode("utf-8")
+    if len(raw) <= limit_bytes:
+        return value
+    if limit_bytes <= 0:
+        return ""
+    if limit_bytes <= 3:
+        return raw[:limit_bytes].decode("utf-8", errors="ignore")
+    return raw[: limit_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+def _truncated_json_payload(
+    report: TraceAllFieldsReport,
+    items: list[dict[str, Any]],
+    omitted_extra: int,
+    drop_keys: tuple[str, ...],
+    hints: list[str],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "flow_id": report.flow_id,
+        "side": report.side,
+        "max_bytes": report.max_bytes,
+        "max_depth": report.max_depth,
+        "items": items,
+        "omitted_by_budget": report.omitted_by_budget + omitted_extra,
+        "omitted_by_depth": report.omitted_by_depth,
+        "omitted_elements": report.omitted_elements,
+        "hints": hints,
+        "truncated": True,
+    }
+    for key in drop_keys:
+        payload.pop(key, None)
+    return payload
+
+
+def format_trace_all_fields_json(report: TraceAllFieldsReport) -> str:
+    """Serialize batch provenance as compact JSON within the --max-bytes budget.
+
+    When the full payload exceeds the budget, leaf values are truncated first,
+    then oversized items are omitted and counted in `omitted_by_budget`; the
+    result carries `truncated: true` and an actionable budget hint.
+    """
+    # Leave one byte for the CLI's trailing newline so stdout stays within --max-bytes.
+    budget = max(0, report.max_bytes - 1)
+    full = trace_all_fields_to_dict(report)
+    full_text = json.dumps(full, ensure_ascii=False, separators=(",", ":"))
+    if len(full_text.encode("utf-8")) <= budget:
+        return full_text
+
+    drop_order = ("omitted_elements", "omitted_by_depth", "max_depth", "max_bytes")
+    hints = ["raise --max-bytes"]
+    chosen_drop: tuple[str, ...] | None = None
+    for count in range(len(drop_order) + 1):
+        candidate_drop = tuple(drop_order[:count])
+        probe = _truncated_json_payload(report, [], 0, candidate_drop, hints)
+        if _json_utf8_bytes(probe) <= budget:
+            chosen_drop = candidate_drop
+            break
+    if chosen_drop is None:
+        hints = ["--max-bytes"]
+        chosen_drop = tuple(drop_order)
+
+    included: list[dict[str, Any]] = []
+    dropped = 0
+
+    def _payload(items: list[dict[str, Any]]) -> dict[str, Any]:
+        return _truncated_json_payload(report, items, dropped, chosen_drop, hints)
+
+    for raw_item in full.get("items", []):
+        if not isinstance(raw_item, dict):
+            dropped += 1
+            continue
+        item = dict(raw_item)
+        if _json_utf8_bytes(_payload(included + [item])) <= budget:
+            included.append(item)
+            continue
+
+        value_text = str(item.get("value", ""))
+        item_trunc = dict(item)
+        item_trunc["value"] = ""
+        item_trunc["value_truncated"] = True
+        if _json_utf8_bytes(_payload(included + [item_trunc])) > budget:
+            dropped += 1
+            continue
+
+        raw_len = len(value_text.encode("utf-8"))
+        lo, hi = 0, raw_len
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            item_trunc["value"] = _bounded_value_bytes(value_text, mid)
+            if _json_utf8_bytes(_payload(included + [item_trunc])) <= budget:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        item_trunc["value"] = _bounded_value_bytes(value_text, best)
+        included.append(dict(item_trunc))
+
+    final_payload = _payload(included)
+    while _json_utf8_bytes(final_payload) > budget and included:
+        included.pop()
+        dropped += 1
+        final_payload = _payload(included)
+
+    if _json_utf8_bytes(final_payload) > budget:
+        final_payload = {
+            "flow_id": report.flow_id,
+            "side": report.side,
+            "items": [],
+            "omitted_by_budget": report.omitted_by_budget + dropped,
+            "hints": ["--max-bytes"],
+            "truncated": True,
+        }
+    return json.dumps(final_payload, ensure_ascii=False, separators=(",", ":"))
