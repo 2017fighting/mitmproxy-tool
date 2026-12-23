@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mitm_inspect.errors import UsageError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_DDL = """
 CREATE TABLE meta (

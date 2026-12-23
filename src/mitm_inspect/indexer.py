@@ -18,6 +18,7 @@ from mitm_inspect.schema import (
     normalize_charset,
     sanitize_str,
 )
+from mitm_inspect.ws import detect_ws_heartbeats
 
 _TEXT_MIME_SUBSTRINGS = (
     "json",
@@ -69,6 +70,17 @@ class _ExtractedBody:
 
 
 @dataclass
+class _ExtractedWsMessage:
+    frame_idx: int
+    ts: float | None
+    from_client: bool
+    is_text: bool
+    is_heartbeat: bool
+    size: int
+    payload_zlib: bytes | None
+
+
+@dataclass
 class _ExtractedFlow:
     file_seq: int
     mitm_uuid: str
@@ -92,6 +104,7 @@ class _ExtractedFlow:
     headers: list[tuple[str, str, str]]  # (side, name, value)
     bodies: list[_ExtractedBody]
     cookies: list[tuple[str, str, str, str, str]]  # (host, name, value, event_type, attrs_json)
+    ws_messages: list[_ExtractedWsMessage]
     req_body_bytes: bytes | None = None
     resp_body_bytes: bytes | None = None
 
@@ -182,6 +195,54 @@ def _short_error(msg: str) -> str:
     if len(clean) <= 32:
         return clean
     return clean[:29] + "..."
+
+
+def _extract_ws_messages(ws: Any) -> list[_ExtractedWsMessage]:
+    """Extract WebSocket frames safely without accessing `.text` on binary frames."""
+    raw_messages = getattr(ws, "messages", None) or []
+    if not raw_messages:
+        return []
+
+    staged: list[tuple[int, float | None, bool, bool, bytes]] = []
+    for frame_idx, msg in enumerate(raw_messages):
+        is_text = bool(getattr(msg, "is_text", False))
+        from_client = bool(getattr(msg, "from_client", False))
+        ts_raw = getattr(msg, "timestamp", None)
+        ts = float(ts_raw) if ts_raw is not None else None
+        raw_content = getattr(msg, "content", None)
+        raw_bytes = bytes(raw_content) if raw_content else b""
+
+        if is_text:
+            # Guard msg.text with msg.is_text so binary frames never raise AttributeError.
+            try:
+                clean_text = sanitize_str(msg.text)
+            except UnicodeDecodeError:
+                clean_text = raw_bytes.decode("utf-8", errors="replace")
+            stored_bytes = clean_text.encode("utf-8")
+        else:
+            stored_bytes = raw_bytes
+
+        staged.append((frame_idx, ts, from_client, is_text, stored_bytes))
+
+    heartbeat_flags = detect_ws_heartbeats([(is_text, data) for _, _, _, is_text, data in staged])
+
+    extracted: list[_ExtractedWsMessage] = []
+    for (frame_idx, ts, from_client, is_text, stored_bytes), is_hb in zip(
+        staged, heartbeat_flags, strict=True
+    ):
+        payload_zlib = zlib.compress(stored_bytes, level=1) if stored_bytes else None
+        extracted.append(
+            _ExtractedWsMessage(
+                frame_idx=frame_idx,
+                ts=ts,
+                from_client=from_client,
+                is_text=is_text,
+                is_heartbeat=is_hb,
+                size=len(stored_bytes),
+                payload_zlib=payload_zlib,
+            )
+        )
+    return extracted
 
 
 def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
@@ -287,9 +348,10 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
         tags.append("HTML")
     if "x-www-form-urlencoded" in req_mime or "multipart/form-data" in req_mime:
         tags.append("FORM")
+    ws_messages: list[_ExtractedWsMessage] = []
     if is_ws:
-        ws_msgs = getattr(ws, "messages", None) or []
-        tags.append(f"WS({len(ws_msgs)}f)")
+        ws_messages = _extract_ws_messages(ws)
+        tags.append(f"WS({len(ws_messages)}f)")
     if set_cookie_count == 1:
         tags.append("Set-Cookie")
     elif set_cookie_count > 1:
@@ -322,6 +384,7 @@ def _extract_http_flow(flow: Any, file_seq: int) -> _ExtractedFlow:
         headers=headers,
         bodies=bodies,
         cookies=cookies,
+        ws_messages=ws_messages,
         req_body_bytes=req_dec_bytes or None,
         resp_body_bytes=resp_dec_bytes or None,
     )
@@ -386,6 +449,7 @@ def _extract_tcp_or_other_flow(flow: Any, file_seq: int, *, is_tcp: bool) -> _Ex
         headers=[],
         bodies=[],
         cookies=[],
+        ws_messages=[],
     )
 
 
@@ -469,6 +533,7 @@ def build_index_db(
         header_rows: list[tuple[Any, ...]] = []
         body_rows: list[tuple[Any, ...]] = []
         cookie_rows: list[tuple[Any, ...]] = []
+        ws_rows: list[tuple[Any, ...]] = []
 
         for flow_id, (item, cls) in enumerate(zip(extracted, classifications), start=1):
             tags = list(item.feature_tags)
@@ -522,6 +587,19 @@ def build_index_db(
                 )
             for host, cname, cval, event_type, attrs_json in item.cookies:
                 cookie_rows.append((flow_id, host, cname, cval, event_type, attrs_json))
+            for wm in item.ws_messages:
+                ws_rows.append(
+                    (
+                        flow_id,
+                        wm.frame_idx,
+                        wm.ts,
+                        1 if wm.from_client else 0,
+                        1 if wm.is_text else 0,
+                        1 if wm.is_heartbeat else 0,
+                        wm.size,
+                        wm.payload_zlib,
+                    )
+                )
 
         with conn:
             conn.execute(
@@ -567,6 +645,13 @@ def build_index_db(
                     "INSERT INTO cookies (flow_id, host, name, value, event_type, attrs_json) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     cookie_rows,
+                )
+            if ws_rows:
+                conn.executemany(
+                    "INSERT INTO ws_messages ("
+                    "flow_id, frame_idx, ts, from_client, is_text, is_heartbeat, size, payload_zlib"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ws_rows,
                 )
     finally:
         conn.close()
