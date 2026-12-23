@@ -42,9 +42,19 @@ def test_real_corpus_cold_build_and_warm_overview_performance(tmp_path: Path) ->
 
     cold_data = json.loads(cold_proc.stdout)
     assert cold_data["meta"]["total_flows"] == 296
-    assert len(cold_data["timeline"]) == 80
-    assert cold_data["pagination"]["total"] == 296
-    assert cold_data["pagination"]["has_more"] is True
+    assert len(cold_data["timeline"]) < 80
+    assert cold_data["pagination"]["has_more"] is False
+    assert cold_data["noise_summary"]["filtered_total"] >= 200
+
+    # --all returns all 296 flows paginated at the 80-row cap
+    all_proc = subprocess.run(
+        [*cold_cmd, "--all"], capture_output=True, text=True, check=False
+    )
+    assert all_proc.returncode == 0, all_proc.stderr
+    all_data = json.loads(all_proc.stdout)
+    assert len(all_data["timeline"]) == 80
+    assert all_data["pagination"]["total"] == 296
+    assert all_data["pagination"]["has_more"] is True
 
     # Verify pretty_host (no raw TUN IPs for Air Arabia) and TCPFlow SNI (mtalk.google.com)
     host_map = {h["host"]: h for h in cold_data["hosts"]}

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mitm_inspect.errors import UsageError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 SCHEMA_DDL = """
 CREATE TABLE meta (
@@ -54,6 +54,8 @@ CREATE TABLE flows (
 CREATE INDEX idx_flows_pretty_host ON flows(pretty_host);
 CREATE INDEX idx_flows_is_noise ON flows(is_noise);
 CREATE INDEX idx_flows_flow_type ON flows(flow_type);
+CREATE INDEX idx_flows_fingerprint ON flows(fingerprint);
+CREATE INDEX idx_flows_redirect_parent ON flows(redirect_parent_id);
 
 CREATE TABLE headers (
     flow_id INTEGER NOT NULL,
