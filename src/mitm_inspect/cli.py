@@ -280,14 +280,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON to stdout.",
     )
 
-    # 4. export <file> <id>
+    # 4. export <file> <id> | export <file> --flows/... --out-dir DIR
     p_export = subparsers.add_parser(
         "export",
-        help="Write a Flow's decoded raw body to disk (-o <path> or auto temp file).",
+        help="Write one Flow's decoded body, or bulk-export fixture Flows plus manifest.json.",
     )
     _add_shared_flags(p_export, suppress_defaults=True)
     p_export.add_argument(
         "pos1",
+        nargs="?",
+        default=None,
         metavar="CAPTURE_OR_ID",
         help="Capture file path (when followed by ID), or Flow ID when using -f or MITM_FILE.",
     )
@@ -296,13 +298,13 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default=None,
         metavar="ID",
-        help="Flow ID (e.g. 154 or #154).",
+        help="Flow ID for single-flow export (e.g. 154 or #154).",
     )
     p_export.add_argument(
         "--side",
-        choices=("req", "resp"),
-        default="resp",
-        help="Which body to export: req or resp (default: resp).",
+        choices=("req", "resp", "both"),
+        default=None,
+        help="Which body to export: req or resp (single default: resp; bulk default: both).",
     )
     p_export.add_argument(
         "-o",
@@ -310,7 +312,48 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="output_path",
         default=None,
         metavar="PATH",
-        help="Destination file path (default: auto-generated temp file).",
+        help="Destination file path for single-flow export (default: auto-generated temp file).",
+    )
+    p_export.add_argument(
+        "--flows",
+        action="append",
+        default=[],
+        metavar="IDS",
+        help="Bulk export comma-separated Flow IDs (e.g. 155,156,157,182 or range 155-157).",
+    )
+    p_export.add_argument(
+        "--url-pattern",
+        dest="url_pattern",
+        default=None,
+        metavar="REGEX",
+        help="Bulk export only Flows whose URL matches this regular expression.",
+    )
+    p_export.add_argument(
+        "--host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="Bulk export only Flows for this host (repeatable or comma-separated).",
+    )
+    p_export.add_argument(
+        "--signal",
+        action="store_true",
+        help="Bulk export only Signal Flows (exclude Noise).",
+    )
+    p_export.add_argument(
+        "--out-dir",
+        dest="out_dir",
+        default=None,
+        metavar="DIR",
+        help="Destination directory for bulk export fixtures and manifest.json.",
+    )
+    p_export.add_argument(
+        "--max-bytes",
+        dest="max_bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Bulk export cap per side in decoded bytes (default: 1000000); larger bodies are skipped.",
     )
     p_export.add_argument(
         "--json",
@@ -810,36 +853,111 @@ def _handle_body(args: argparse.Namespace) -> int:
 def _handle_export(args: argparse.Namespace) -> int:
     from mitm_inspect.inspect_flow import export_body
 
-    capture_path, flow_id = resolve_capture_and_flow_id(args)
+    bulk_flags = bool(
+        args.flows
+        or args.url_pattern is not None
+        or args.host
+        or args.signal
+        or args.out_dir is not None
+    )
+    is_bulk = args.pos2 is None and bulk_flags
+
+    if args.pos2 is not None and bulk_flags:
+        raise UsageError(
+            "Bulk export selectors (--flows/--url-pattern/--host/--signal/--out-dir) "
+            "cannot be combined with a single Flow ID."
+        )
+
+    if not is_bulk:
+        if args.pos1 is None:
+            raise UsageError(
+                "Missing CAPTURE/ID for single-flow export (or use --flows ... --out-dir DIR for bulk export)."
+            )
+        side = args.side or "resp"
+        if side == "both":
+            raise UsageError("--side both is only valid for bulk export (--flows/--host/...).")
+        capture_path, flow_id = resolve_capture_and_flow_id(args)
+        idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+        conn = open_db(idx.db_path, read_only=True)
+        try:
+            result = export_body(
+                conn,
+                flow_id,
+                side=side,
+                output_path=args.output_path,
+            )
+        finally:
+            conn.close()
+
+        if args.as_json:
+            print(
+                json.dumps(
+                    {
+                        "flow_id": result.flow_id,
+                        "side": result.side,
+                        "path": str(result.path),
+                        "size_bytes": result.size_bytes,
+                        "content_type": result.content_type,
+                        "is_text": result.is_text,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(str(result.path))
+        return 0
+
+    from mitm_inspect.bulk_export import (
+        DEFAULT_BULK_MAX_BYTES,
+        BulkExportOptions,
+        format_bulk_export_text,
+        parse_flow_id_list,
+        query_bulk_export,
+    )
+
+    if args.out_dir is None:
+        raise UsageError("Bulk export requires --out-dir DIR.")
+    if args.url_pattern is not None:
+        import re
+
+        try:
+            re.compile(args.url_pattern)
+        except re.error as exc:
+            raise UsageError(f"Invalid --url-pattern regex: {exc}") from exc
+
+    capture_path = resolve_capture_path(
+        args.pos1,
+        getattr(args, "file_flag", None),
+        allow_env=True,
+        required=True,
+    )
+    assert capture_path is not None
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
 
+    max_bytes = DEFAULT_BULK_MAX_BYTES if args.max_bytes is None else int(args.max_bytes)
+    if max_bytes < 1:
+        raise UsageError("--max-bytes must be >= 1")
+
+    options = BulkExportOptions(
+        flows=parse_flow_id_list(args.flows),
+        hosts=_parse_host_list(args.host),
+        url_pattern=args.url_pattern,
+        signal=bool(args.signal),
+        side=args.side or "both",
+        out_dir=Path(args.out_dir),
+        max_bytes=max_bytes,
+    )
     conn = open_db(idx.db_path, read_only=True)
     try:
-        result = export_body(
-            conn,
-            flow_id,
-            side=args.side,
-            output_path=args.output_path,
-        )
+        bulk_result = query_bulk_export(conn, options)
     finally:
         conn.close()
 
     if args.as_json:
-        print(
-            json.dumps(
-                {
-                    "flow_id": result.flow_id,
-                    "side": result.side,
-                    "path": str(result.path),
-                    "size_bytes": result.size_bytes,
-                    "content_type": result.content_type,
-                    "is_text": result.is_text,
-                },
-                ensure_ascii=False,
-            )
-        )
+        print(json.dumps(bulk_result.manifest, ensure_ascii=False))
     else:
-        print(str(result.path))
+        print(format_bulk_export_text(bulk_result))
     return 0
 
 
