@@ -66,7 +66,7 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 
 | Command | Arguments & Verified Flags | Purpose |
 | --- | --- | --- |
-| `overview` | `[CAPTURE]` `--host` `--exclude-host` `--all` `--include-static` `--limit` `--offset` `--json` | Full Host Summary Table and compact chronological Signal timeline (80-row default cap) |
+| `overview` | `[CAPTURE]` `--host` `--exclude-host` `--all` `--include-static` `--limit` `--offset` `--json` | Full Host Summary Table and compact chronological Signal timeline (80-row default cap); repeated request bodies collapse as `×N [#a..#b]` with `[repeat]` and expose `duplicate_of` in `--json` |
 | `flows` | `[CAPTURE]` `--host` `--url-pattern REGEX` `--method` `--status CODE\|Nxx\|ERR` `--since ID` `--until ID` `--all` `--json` | Filter Flows directly by host, URL regex, method, status/ERR, and Flow ID range; default Noise filtering matches `overview` |
 | `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints |
 | `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, extract HTML/3DS forms & JS state, or output raw decoded bodies |

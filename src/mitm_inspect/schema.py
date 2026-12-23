@@ -11,7 +11,7 @@ from pathlib import Path
 
 from mitm_inspect.errors import UsageError
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 FTS_NOISE_BODY_MAX_BYTES = 65536
 
 SCHEMA_DDL = """
@@ -49,6 +49,7 @@ CREATE TABLE flows (
     is_noise INTEGER NOT NULL DEFAULT 0,
     noise_reason TEXT,
     fingerprint TEXT,
+    request_fingerprint TEXT,
     redirect_parent_id INTEGER,
     feature_tags_json TEXT NOT NULL DEFAULT '[]'
 );
@@ -57,6 +58,7 @@ CREATE INDEX idx_flows_pretty_host ON flows(pretty_host);
 CREATE INDEX idx_flows_is_noise ON flows(is_noise);
 CREATE INDEX idx_flows_flow_type ON flows(flow_type);
 CREATE INDEX idx_flows_fingerprint ON flows(fingerprint);
+CREATE INDEX idx_flows_request_fingerprint ON flows(request_fingerprint);
 CREATE INDEX idx_flows_redirect_parent ON flows(redirect_parent_id);
 
 CREATE TABLE headers (

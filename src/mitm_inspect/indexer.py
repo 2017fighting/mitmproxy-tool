@@ -1023,6 +1023,7 @@ def build_index_db(
                     1 if cls.is_noise else 0,
                     cls.noise_reason,
                     cls.fingerprint,
+                    cls.request_fingerprint,
                     cls.redirect_parent_id,
                     json.dumps(tags, ensure_ascii=False),
                 )
@@ -1111,8 +1112,8 @@ def build_index_db(
                     "method, scheme, pretty_host, path, query, pretty_url, "
                     "status_code, error_msg, req_content_type, resp_content_type, "
                     "req_size_dec, resp_size_raw, resp_size_dec, is_noise, "
-                    "noise_reason, fingerprint, redirect_parent_id, feature_tags_json"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "noise_reason, fingerprint, request_fingerprint, redirect_parent_id, feature_tags_json"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     flow_rows,
                 )
             if header_rows:

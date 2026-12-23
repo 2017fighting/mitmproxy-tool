@@ -20,7 +20,7 @@ mitm-inspect overview <file.mitm>
 mitm-inspect overview <file.mitm> --host api.example.com,3ds.provider.com
 ```
 
-- Reads the full Host Summary Table and the **Noise**-filtered, collapsed chronological **Signal** timeline (static assets, telemetry, **Soft-404**s, probes, and polling collapsed; failures and retries preserved).
+- Reads the full Host Summary Table and the **Noise**-filtered, collapsed chronological **Signal** timeline (static assets, telemetry, **Soft-404**s, probes, and polling collapsed; repeated identical method + URL + request-body **Flows** collapse as `×N [#a..#b]` with `[repeat]` and `duplicate_of` in `--json`; failures and retries preserved).
 - Use `--exclude-host <h>` to drop background hosts, `--offset`/`--limit` when more than 80 timeline rows exist, `--include-static` when checking static JS bundles, or `--all` to reveal all **Noise** **Flow**s.
 - **Done when:** you have the target business hosts, milestone **Flow** `#ID`s, any **Redirect Chain**s, WebSocket connections (`WS(Nf)`), and failed/retried **Flow**s.
 - To enumerate matching calls directly (for example every `/api/payment/*` call or every `ERR` Flow), use `mitm-inspect flows <file.mitm> --url-pattern '/api/payment/' --status ERR`; `--host`, `--method`, `--status`, `--since`/`--until`, `--all`, and `--json` narrow the same Noise-filtered index.
