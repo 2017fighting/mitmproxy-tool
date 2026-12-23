@@ -1502,6 +1502,111 @@ def _extract_field_from_side(
     return None
 
 
+def _normalize_field_expr(expr: str) -> str:
+    cleaned = expr.strip()
+    if not cleaned:
+        return cleaned
+    return cleaned if cleaned.startswith((".", "[")) else f".{cleaned}"
+
+
+def _format_child_path(base: str, key: str) -> str:
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", key):
+        return f"{base}.{key}"
+    return f"{base}[{key!r}]"
+
+
+def _diagnose_field_on_side(
+    conn: sqlite3.Connection,
+    meta: _FlowMeta,
+    side: str,
+    field_expr: str,
+) -> dict[str, Any] | None:
+    """Explain why `field_expr` did not extract a scalar from `side`.
+
+    Returns a container diagnostic when the path resolves to a dict/list, or a
+    `missing` diagnostic carrying available top-level keys/indices otherwise.
+    """
+    ct = ((meta.req_content_type if side == "req" else meta.resp_content_type) or "").lower()
+    body = read_body(conn, meta.id, side)
+    if body is None or not body.is_text:
+        return None
+
+    text = body.text()
+    stripped = text.lstrip()
+    top_level: list[str] = []
+    top_kind: str | None = None
+    if "json" in ct or stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if parsed is not None:
+            if isinstance(parsed, dict):
+                top_kind = "object"
+                top_level = [str(k) for k in parsed.keys()]
+            elif isinstance(parsed, list):
+                top_kind = "array"
+                top_level = [f"[{i}]" for i in range(min(len(parsed), 20))]
+            try:
+                val = _resolve_with_autodecode(parsed, field_expr)
+            except PathResolutionError:
+                val = None
+            if isinstance(val, (dict, list)):
+                base = _normalize_field_expr(field_expr)
+                if isinstance(val, dict):
+                    keys = [str(k) for k in val.keys()]
+                    children = [_format_child_path(base, k) for k in keys]
+                    return {
+                        "kind": "container",
+                        "side": side,
+                        "container_kind": "object",
+                        "path": base,
+                        "children": children,
+                        "total": len(keys),
+                    }
+                children = [f"{base}[{i}]" for i in range(len(val))]
+                return {
+                    "kind": "container",
+                    "side": side,
+                    "container_kind": "array",
+                    "path": base,
+                    "children": children,
+                    "total": len(val),
+                }
+            if top_level:
+                return {
+                    "kind": "missing",
+                    "side": side,
+                    "top_kind": top_kind,
+                    "top_level": top_level,
+                }
+
+    if "x-www-form-urlencoded" in ct or (
+        side == "req" and "=" in text and not stripped.startswith(("{", "[", "<"))
+    ):
+        names = [f.name for f in decode_form_urlencoded(text)]
+        if names:
+            return {
+                "kind": "missing",
+                "side": side,
+                "top_kind": "form fields",
+                "top_level": names,
+            }
+
+    if "multipart/form-data" in ct:
+        mf = decode_multipart_bytes(body.data, ct)
+        names = [f.name for f in mf]
+        if names:
+            return {
+                "kind": "missing",
+                "side": side,
+                "top_kind": "multipart fields",
+                "top_level": names,
+            }
+
+    return None
+
+
 def _extract_locator_target(
     conn: sqlite3.Connection,
     locator: TraceLocator,
@@ -1587,14 +1692,52 @@ def _extract_locator_target(
 
     if locator.kind == "field":
         sides_to_try = [locator.side] if locator.side else ["req", "resp"]
+        container_diag: dict[str, Any] | None = None
+        missing_diags: list[dict[str, Any]] = []
         for s in sides_to_try:
             extracted = _extract_field_from_side(conn, meta, s, locator.name)
             if extracted is not None:
                 val, label, blob = extracted
                 return val, s, label, blob
+            diag = _diagnose_field_on_side(conn, meta, s, locator.name)
+            if diag is None:
+                continue
+            if diag["kind"] == "container" and container_diag is None:
+                container_diag = diag
+            elif diag["kind"] == "missing":
+                missing_diags.append(diag)
+        if container_diag is not None:
+            path = container_diag["path"]
+            kind_label = container_diag["container_kind"]
+            total = int(container_diag["total"])
+            children = list(container_diag["children"])
+            shown = children[:12]
+            suffix = f" (+{total - len(shown)} more)" if total > len(shown) else ""
+            side = container_diag["side"]
+            child_text = ", ".join(shown) if shown else "(no children)"
+            raise UsageError(
+                f"Field {locator.name!r} on Flow #{meta.id} resolves to a container "
+                f"({kind_label} with {total} {'key' if kind_label == 'object' else 'item'}"
+                f"{'' if total == 1 else 's'}), not a scalar value. Child paths: "
+                f"{child_text}{suffix}. Use 'mitm-inspect body <CAPTURE> #{meta.id} "
+                f"--side {side} --keys --path {path}' to list all children, or pass one "
+                f"of the child paths to trace --field."
+            )
+        hint_parts: list[str] = []
+        for diag in missing_diags:
+            kind = diag.get("top_kind") or "keys"
+            vals = list(diag.get("top_level") or [])
+            shown = vals[:20]
+            more = f", ... (+{len(vals) - len(shown)} more)" if len(vals) > len(shown) else ""
+            hint_parts.append(
+                f"Available top-level {kind} on {diag['side']}: "
+                f"[{', '.join(repr(v) for v in shown)}{more}]"
+            )
+        hint = (" " + " ".join(hint_parts)) if hint_parts else ""
         raise UsageError(
             f"Field {locator.name!r} not found on Flow #{meta.id} "
-            f"({meta.method} {meta.host}{meta.path})."
+            f"({meta.method} {meta.host}{meta.path}).{hint} "
+            f"Use 'mitm-inspect body <CAPTURE> #{meta.id} --keys' to inspect the body shape."
         )
 
     raise UsageError(f"Unsupported trace locator kind: {locator.kind!r}")

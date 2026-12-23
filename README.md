@@ -71,7 +71,7 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 | `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints |
 | `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, extract HTML/3DS forms & JS state, or output raw decoded bodies |
 | `search` | `<CAPTURE> <PATTERN>` `--host` `--side req\|resp` `--all` `--limit` `--regex`/`-E` `--case-sensitive` `--json` | Fast SQLite FTS5 and regex search across URLs, headers, bodies, WebSocket frames, and decoded artifacts |
-| `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME)` `--side req\|resp` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers |
+| `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME)` `--side req\|resp` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers; container `--field` paths report child paths and missing paths list top-level keys |
 | `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |
 | `ws` | `<CAPTURE> <ID>` `--all-frames` `--limit` `--offset` `--json` | Inspect WebSocket frames with repeated heartbeat collapsing (`×N`) and text/JSON/SignalR decoding |
 | `export` | `<CAPTURE> <ID>` `--side req\|resp` `-o/--output PATH` `--json` | Write a Flow's decoded raw body to disk (`-o` or auto temp file) |

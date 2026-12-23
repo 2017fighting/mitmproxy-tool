@@ -60,6 +60,7 @@ mitm-inspect trace <file.mitm> <raw-value>
 ```
 
 - **Tracing structured blobs:** passing `--field <blob>` for an encoded structured payload (such as a Base64/Base64url JSON 3DS parameter like `threeDSMethodData`, a JWT, or a URL-encoded JSON string) automatically decodes the blob and traces its inner dynamic fields across encoding boundaries (for example `[b64→json]` → `[b64url→json]`). You can also drill straight into an inner field with dotted syntax (such as `--field threeDSMethodData.threeDSServerTransID`).
+- **Container or missing `--field` paths:** `trace --field` traces scalar leaves. If the path is an object/array, the error lists child paths and suggests `body --keys --path <path>`; if the path is absent, the error lists available top-level keys for that side.
 - **Reading the report:** check **Origin**, **Transform / Hop Chain**, and **Consumers**.
   - A tag like `[from static JS #N (after #M)]` means no earlier **Signal** response produced the value, so `trace` fell back to a static JS asset (typically a hardcoded frontend API key or config value).
   - Telemetry **Noise** consumers are hidden by default; pass `--all` only if you need to inspect them.
