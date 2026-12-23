@@ -1,0 +1,26 @@
+[project]
+name = "mitm-inspect"
+version = "0.1.0"
+description = "AI-native CLI tool for analyzing mitmproxy .mitm captures without overflowing LLM context windows"
+requires-python = ">=3.12"
+dependencies = [
+    "mitmproxy>=11.0.0",
+]
+
+[project.scripts]
+mitm-inspect = "mitm_inspect.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mitm_inspect"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

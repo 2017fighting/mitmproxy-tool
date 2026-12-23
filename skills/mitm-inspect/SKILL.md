@@ -1,0 +1,99 @@
+---
+name: mitm-inspect
+description: Reverse-engineer HTTP/HTTPS and WebSocket API workflows from mitmproxy .mitm captures without overflowing LLM context. Use whenever inspecting a .mitm file, scoping traffic hosts, mapping cookie/auth lifecycles, extracting HTML/3DS forms or JS state, tracing dynamic token/field provenance across flows, or reproducing a captured business flow.
+---
+
+# mitm-inspect
+
+Use the `mitm-inspect` CLI against `.mitm` **Captures** to reverse-engineer business workflows progressively while staying within compact context budgets. The first command builds a local SQLite **Index**; every subsequent query reads that **Index** directly in milliseconds without importing `mitmproxy`.
+
+Tip: export `MITM_FILE=/path/to/capture.mitm` (or pass `<file.mitm>` positionally / `-f <file.mitm>`). Flow IDs accept `154` or `#154`.
+
+## 5-Step Progressive Reverse-Engineering Playbook
+
+Follow these steps in order. Do not skip ahead to raw payloads before completing the earlier steps.
+
+### 1. Scope traffic (`overview`)
+
+```bash
+mitm-inspect overview <file.mitm>
+mitm-inspect overview <file.mitm> --host api.example.com,3ds.provider.com
+```
+
+- Reads the full Host Summary Table and the **Noise**-filtered, collapsed chronological **Signal** timeline (static assets, telemetry, **Soft-404**s, probes, and polling collapsed; failures and retries preserved).
+- Use `--exclude-host <h>` to drop background hosts, `--offset`/`--limit` when more than 80 timeline rows exist, `--include-static` when checking static JS bundles, or `--all` to reveal all **Noise** **Flow**s.
+- **Done when:** you have the target business hosts, milestone **Flow** `#ID`s, any **Redirect Chain**s, WebSocket connections (`WS(Nf)`), and failed/retried **Flow**s.
+
+### 2. Map session and auth state (`cookies`)
+
+```bash
+mitm-inspect cookies <file.mitm> --host api.example.com
+```
+
+- Groups every cookie per host into:
+  1. **Server `Set-Cookie`** (sliding-TTL refreshes deduplicated to earliest issuance `#ID` with refresh count and value transitions),
+  2. **JS-written** (linked to the originating prior response body/HTML field), and
+  3. **Pre-existing / client-generated** (annotated with decoded tags such as `[jwt]`).
+- **Done when:** you know which cookies come from server `Set-Cookie`, which must be copied from prior API/HTML responses, and which are pre-existing browser or WAF state.
+
+### 3. Walk key payloads as Skeletons (`show`)
+
+```bash
+mitm-inspect show <file.mitm> <#id>
+```
+
+- Inspects each milestone **Flow** within a `~4 KB` default budget (`--max-bytes` to adjust, `--all-headers` to show filtered boilerplate headers).
+- Renders smart JSON **Skeleton**s (surfacing tail keys and array discriminator values), caps oversized inline strings (such as embedded HTML), and annotates auto-decoded URL, form, multipart, and `[html-in-json]` payloads.
+- **Done when:** you have the ordered endpoint sequence, required headers, request/response schemas, and a list of every dynamic parameter needed to reproduce the workflow.
+
+### 4. Lock dynamic parameter Provenance (`trace`)
+
+Prefer flow-anchored locators over raw string search whenever you know which **Flow** consumes the value:
+
+```bash
+mitm-inspect trace <file.mitm> <#id> --field <path>
+mitm-inspect trace <file.mitm> <#id> --cookie <name>
+mitm-inspect trace <file.mitm> <#id> --header <name>
+mitm-inspect trace <file.mitm> <#id> --query <name>
+mitm-inspect trace <file.mitm> <raw-value>
+```
+
+- **Tracing structured blobs:** passing `--field <blob>` for an encoded structured payload (such as a Base64/Base64url JSON 3DS parameter like `threeDSMethodData`, a JWT, or a URL-encoded JSON string) automatically decodes the blob and traces its inner dynamic fields across encoding boundaries (for example `[b64→json]` → `[b64url→json]`). You can also drill straight into an inner field with dotted syntax (such as `--field threeDSMethodData.threeDSServerTransID`).
+- **Reading the report:** check **Origin**, **Transform / Hop Chain**, and **Consumers**.
+  - A tag like `[from static JS #N (after #M)]` means no earlier **Signal** response produced the value, so `trace` fell back to a static JS asset (typically a hardcoded frontend API key or config value).
+  - Telemetry **Noise** consumers are hidden by default; pass `--all` only if you need to inspect them.
+- **Done when:** every dynamic request parameter is traced to an earlier response/WebSocket origin + transform chain, a static JS constant, or confirmed pre-existing/client-generated state.
+
+### 5. Grab surgical samples (`body`, `ws`, `search`)
+
+```bash
+# Inspect JSON keys or drill a single element/slice (use --side req for request bodies)
+mitm-inspect body <file.mitm> <#id> --keys
+mitm-inspect body <file.mitm> <#id> --path .data.ancillaries[0]
+
+# Extract HTML <form>, hidden inputs, JS state, and JS redirects (works on HTML and [html-in-json])
+mitm-inspect body <file.mitm> <#id> --html
+
+# Inspect WebSocket frames (collapses repeated heartbeats ×N; decodes text/JSON/SignalR)
+mitm-inspect ws <file.mitm> <#id>
+
+# Full-text (FTS5) or regex search across URLs, headers, bodies, WS frames, and decoded artifacts
+mitm-inspect search <file.mitm> <pattern> --host api.example.com
+```
+
+- When a drilled JSON sub-tree still exceeds `--max-bytes`, `body` downgrades to a **Skeleton** and prints the exact next-step command.
+- Use `ws --all-frames` only when you need to expand collapsed heartbeat runs, and `search --all` only when searching inside **Noise** (such as static JS bundles).
+- **Done when:** you have exact sample payloads and wire formats for every request and parser you need to implement.
+
+## Hard Context-Protection Rules
+
+- **Use `mitm-inspect` instead of writing ad-hoc `.mitm` parsers.** Never write throwaway Python scripts importing `mitmproxy.io.FlowReader` to inspect a **Capture**; `mitm-inspect` already resolves TUN-mode `pretty_host`, decompresses bodies, handles broken encodings, extracts HTML/3DS state, and queries the cached **Index**.
+- **Check the Skeleton before touching raw payloads.** Never run `body --raw` on a large or unfamiliar payload; start with `show`, then narrow with `body --keys` or `body --path <expr>`. If you genuinely need the full decoded payload on disk for an external tool, write it to a file with `mitm-inspect export <file.mitm> <#id> -o <path>`.
+- **Honor encoding Provenance tags when writing client code.** `mitm-inspect` auto-decodes values for readability and labels them with tags such as `[b64→json]`, `[b64url→json]`, `[b64url+gzip→query]`, `[url→json]`, `[jwt]`, `[multipart→json]`, and `[html-in-json]`. Always re-apply the exact wire encoding (including unpadded Base64url or form-encoding where tagged) in your reproduced client requests.
+- **Use `--json` for programmatic parsing.** Every query subcommand supports `--json` on `stdout`. `stdout` carries data only; `stderr` carries cold **Index** build notices and errors.
+
+## Operational Reference
+
+- **Stateless file addressing:** positional `<file.mitm>`, `-f/--file <file.mitm>`, or `MITM_FILE` env var.
+- **Cache management:** `mitm-inspect cache <list|clear|rebuild> [file.mitm]` (override cache directory with `--cache-dir` or `MITM_ANALYZER_CACHE_DIR`).
+- **Full flags:** run `mitm-inspect <command> --help` instead of guessing options.

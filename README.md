@@ -1,0 +1,124 @@
+# mitm-inspect
+
+`mitm-inspect` is a standalone Python CLI tool and companion Agent Skill for analyzing native `mitmproxy` `.mitm` captures without overflowing LLM context windows. It indexes each capture once into a local SQLite Index (with FTS5) so repeated queries run in milliseconds with zero `mitmproxy` import overhead. Built for AI agents and engineers reverse-engineering HTTP/HTTPS and WebSocket business workflows.
+
+## Requirements
+
+- Python `>= 3.12`
+- [`uv`](https://docs.astral.sh/uv/)
+
+## Installation
+
+Install the `mitm-inspect` CLI globally from a local clone with `uv`:
+
+```bash
+uv tool install .
+```
+
+For an editable install while developing locally:
+
+```bash
+uv tool install --editable .
+```
+
+To run directly from the repository environment without installing globally:
+
+```bash
+uv sync
+uv run mitm-inspect --help
+```
+
+## Configuration
+
+`mitm-inspect` is stateless and never writes files into the capture's source directory.
+
+- **Capture file addressing:** pass `<capture.mitm>` positionally, with `-f`/`--file <capture.mitm>`, or via the `MITM_FILE` environment variable. Flow IDs accept `154` or `#154`.
+- **Index cache directory:** defaults to `$XDG_CACHE_HOME/mitm-analyzer/` (fallback `~/.cache/mitm-analyzer/`). Override with `--cache-dir <dir>` or the `MITM_ANALYZER_CACHE_DIR` environment variable.
+- **Output streams:** `stdout` emits data only (compact text by default, or machine-readable JSON with `--json`); `stderr` emits cold index build notices and errors.
+
+## Quick start
+
+```bash
+export MITM_FILE=/path/to/session.mitm
+
+# 1. Scope hosts and inspect the noise-filtered Signal timeline
+mitm-inspect overview
+
+# 2. Map Server Set-Cookie, JS-written, and pre-existing cookies
+mitm-inspect cookies --host api.example.com
+
+# 3. Inspect a Flow's headers and budget-safe JSON/form/HTML Skeleton
+mitm-inspect show #42
+
+# 4. Trace dynamic token, cookie, header, query, or structured-blob provenance
+mitm-inspect trace #42 --header x-csrf-token
+
+# 5. Drill a JSON path or extract HTML forms/JS state
+mitm-inspect body #42 --path .data.items[0]
+mitm-inspect body #43 --html
+```
+
+Run `mitm-inspect <command> --help` for the complete option list of any subcommand.
+
+## Commands
+
+All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
+
+| Command | Arguments & Verified Flags | Purpose |
+| --- | --- | --- |
+| `overview` | `[CAPTURE]` `--host` `--exclude-host` `--all` `--include-static` `--limit` `--offset` `--json` | Full Host Summary Table and compact chronological Signal timeline (80-row default cap) |
+| `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints |
+| `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, extract HTML/3DS forms & JS state, or output raw decoded bodies |
+| `search` | `<CAPTURE> <PATTERN>` `--host` `--side req\|resp` `--all` `--limit` `--regex`/`-E` `--case-sensitive` `--json` | Fast SQLite FTS5 and regex search across URLs, headers, bodies, WebSocket frames, and decoded artifacts |
+| `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME)` `--side req\|resp` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers |
+| `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |
+| `ws` | `<CAPTURE> <ID>` `--all-frames` `--limit` `--offset` `--json` | Inspect WebSocket frames with repeated heartbeat collapsing (`×N`) and text/JSON/SignalR decoding |
+| `export` | `<CAPTURE> <ID>` `--side req\|resp` `-o/--output PATH` `--json` | Write a Flow's decoded raw body to disk (`-o` or auto temp file) |
+| `cache` | `<list \| clear [CAPTURE] \| rebuild [CAPTURE]>` `--cache-dir` `--json` | Inspect, clear, or force-rebuild cached SQLite Indexes |
+
+## Agent Skill registration
+
+The companion Agent Skill lives in [`skills/mitm-inspect/SKILL.md`](skills/mitm-inspect/SKILL.md). Register `skills/mitm-inspect` with your coding agent using a symlink to your local checkout:
+
+- **pi:**
+  ```bash
+  mkdir -p ~/.pi/agent/skills
+  ln -s "$(pwd)/skills/mitm-inspect" ~/.pi/agent/skills/mitm-inspect
+  ```
+- **Claude Code:**
+  ```bash
+  # User-level
+  mkdir -p ~/.claude/skills
+  ln -s "$(pwd)/skills/mitm-inspect" ~/.claude/skills/mitm-inspect
+
+  # Or project-level
+  mkdir -p .claude/skills
+  ln -s /path/to/mitm-inspect/skills/mitm-inspect .claude/skills/mitm-inspect
+  ```
+- **Codex:**
+  ```bash
+  mkdir -p ~/.codex/skills
+  ln -s "$(pwd)/skills/mitm-inspect" ~/.codex/skills/mitm-inspect
+  ```
+  (You can also symlink once into `~/.agents/skills/mitm-inspect` if your agent setup shares `~/.agents/skills`.)
+- **chezmoi:**
+  Track the skill inside your chezmoi source directory so `chezmoi apply` keeps it synced across machines:
+  ```bash
+  mkdir -p "$(chezmoi source-path)/dot_agents/skills/mitm-inspect"
+  cp skills/mitm-inspect/SKILL.md "$(chezmoi source-path)/dot_agents/skills/mitm-inspect/SKILL.md"
+  chezmoi apply
+  ```
+  (Or create a chezmoi symlink template `symlink_dot_agents/skills/mitm-inspect` pointing to your local clone path.)
+
+## Testing
+
+```bash
+uv run pytest -q
+```
+
+Real-corpus baseline tests automatically skip when the external sample `.mitm` capture is absent; all synthetic unit, edge-case, and end-to-end smoke tests run unconditionally.
+
+## Documentation
+
+- [Domain Glossary](GLOSSARY.md) — shared terminology (**Capture**, **Flow**, **Noise**, **Signal**, **Soft-404**, **Redirect Chain**, **Skeleton**, **Provenance**, **Index**)
+- [Companion Agent Skill](skills/mitm-inspect/SKILL.md) — 5-step progressive reverse-engineering playbook and context-protection guardrails
