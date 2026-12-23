@@ -362,6 +362,57 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON metadata to stdout.",
     )
 
+    # 4b. diff <CAPTURE> <ID_A> <ID_B> | <CAPTURE_A> <ID_A> <CAPTURE_B> <ID_B>
+    p_diff = subparsers.add_parser(
+        "diff",
+        help="Compare two Flows' request wires (headers, cookies, query, body) with structural diff.",
+    )
+    _add_shared_flags(p_diff, suppress_defaults=True)
+    p_diff.add_argument(
+        "pos1",
+        metavar="CAPTURE_OR_ID_A",
+        help="Capture path (3-arg same-capture form) or Capture A path (4-arg form).",
+    )
+    p_diff.add_argument(
+        "pos2",
+        metavar="ID_OR_CAPTURE_B",
+        help="Flow ID A (same-capture form) or Flow ID A (4-arg form).",
+    )
+    p_diff.add_argument(
+        "pos3",
+        metavar="ID_OR_ID_B",
+        help="Flow ID B (same-capture form) or Capture B path (4-arg form).",
+    )
+    p_diff.add_argument(
+        "pos4",
+        nargs="?",
+        default=None,
+        metavar="ID_B",
+        help="Flow ID B (4-arg cross-capture form).",
+    )
+    p_diff.add_argument(
+        "--ignore-values",
+        action="append",
+        default=[],
+        metavar="FIELD",
+        help="Ignore value differences for FIELD (repeatable; e.g. transactionId, body.sessionId, query.pnr).",
+    )
+    p_diff.add_argument(
+        "--mask",
+        action="append",
+        nargs="?",
+        const="*",
+        default=[],
+        metavar="FIELD",
+        help="Mask FIELD value differences (repeatable); bare --mask masks auto-detected dynamic fields.",
+    )
+    p_diff.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON diff to stdout.",
+    )
+
     # 5. cache <list|clear|rebuild>
     p_cache = subparsers.add_parser(
         "cache",
@@ -961,6 +1012,72 @@ def _handle_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_diff(args: argparse.Namespace) -> int:
+    from mitm_inspect.wire_diff import (
+        DiffOptions,
+        diff_to_dict,
+        format_diff_text,
+        query_diff,
+    )
+
+    if args.pos4 is not None:
+        capture_a = Path(args.pos1).expanduser()
+        id_a = parse_flow_id(args.pos2)
+        capture_b = Path(args.pos3).expanduser()
+        id_b = parse_flow_id(args.pos4)
+    else:
+        capture_a = resolve_capture_path(
+            args.pos1,
+            getattr(args, "file_flag", None),
+            allow_env=True,
+            required=True,
+        )
+        assert capture_a is not None
+        capture_b = capture_a
+        id_a = parse_flow_id(args.pos2)
+        id_b = parse_flow_id(args.pos3)
+
+    same_capture = capture_a.resolve() == capture_b.resolve()
+    idx_a = _ensure_index_with_notice(capture_a, getattr(args, "cache_dir", None))
+    if capture_b.resolve() == capture_a.resolve():
+        idx_b = idx_a
+    else:
+        idx_b = _ensure_index_with_notice(capture_b, getattr(args, "cache_dir", None))
+
+    mask_values = list(args.mask or [])
+    mask_fields = tuple(v for v in mask_values if v != "*")
+    mask_all = any(v == "*" for v in mask_values)
+    options = DiffOptions(
+        ignore_values=tuple(args.ignore_values or ()),
+        mask_fields=mask_fields,
+        mask_all=mask_all,
+        same_capture=same_capture,
+    )
+
+    conn_a = open_db(idx_a.db_path, read_only=True)
+    conn_b = conn_a if idx_b.db_path == idx_a.db_path else open_db(idx_b.db_path, read_only=True)
+    try:
+        report = query_diff(
+            conn_a,
+            id_a,
+            conn_b,
+            id_b,
+            capture_a=str(capture_a),
+            capture_b=str(capture_b),
+            options=options,
+        )
+    finally:
+        if conn_b is not conn_a:
+            conn_b.close()
+        conn_a.close()
+
+    if args.as_json:
+        print(json.dumps(diff_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_diff_text(report))
+    return 0
+
+
 def _handle_ws(args: argparse.Namespace) -> int:
     from mitm_inspect.ws import WsOptions, format_ws_text, query_ws, ws_to_dict
 
@@ -1362,6 +1479,8 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_body(args)
         if args.command == "export":
             return _handle_export(args)
+        if args.command == "diff":
+            return _handle_diff(args)
         if args.command == "cache":
             return _handle_cache(args)
         if args.command == "ws":
