@@ -47,6 +47,10 @@ mitm-inspect overview
 # 2. Map Server Set-Cookie, JS-written, and pre-existing cookies
 mitm-inspect cookies --host api.example.com
 
+# Cross-host redirect/3DS cookie hop chain
+mitm-inspect cookies --flow 155..200
+mitm-inspect cookies --host-chain shop.example.com,pay.adyen.com
+
 # 3. Inspect a Flow's headers and budget-safe JSON/form/HTML Skeleton
 mitm-inspect show #42
 
@@ -74,7 +78,7 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 | `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--schema` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, render a typed JSON schema tree (`--schema`: types, nullability, heterogeneous array variants grouped by discriminator/key-set with counts, required/optional fields, truncated samples, low-cardinality string enums; budget-safe downgrade + hints), extract HTML/3DS forms & JS state, or output raw decoded bodies |
 | `search` | `<CAPTURE> <PATTERN>` `--host` `--side req\|resp` `--all` `--limit` `--regex`/`-E` `--case-sensitive` `--json` | Fast SQLite FTS5 and regex search across URLs, headers, bodies, WebSocket frames, and decoded artifacts |
 | `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME \| <ID> --all-fields)` `--side req\|resp` `--max-bytes` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers; container `--field` paths report child paths and missing paths list top-level keys; `--all-fields` batches every non-constant leaf (JSON body fields, query params, named cookies, custom headers) into one budget-safe table (`--side` defaults to `req`, `--max-bytes` default 4096) showing origin or `pre-existing` / `static JS` |
-| `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |
+| `cookies` | `[CAPTURE]` `--host` `--flow A..B` `--host-chain HOSTA,HOSTB` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing); `--flow`/`--host-chain` switch to a chronological cross-host hop view showing cookies set/sent per hop, `Domain`/`Path`/`SameSite`/`Partitioned` constraints, JS-written origins, cross-host carried cookies, and third-party restriction notes (Noise hops hidden unless in range count) |
 | `ws` | `<CAPTURE> <ID>` `--all-frames` `--limit` `--offset` `--json` | Inspect WebSocket frames with repeated heartbeat collapsing (`×N`) and text/JSON/SignalR decoding |
 | `export` | `<CAPTURE> <ID>` `--side req\|resp` `-o/--output PATH` `--json` | Write a Flow's decoded raw body to disk (`-o` or auto temp file) |
 | `cache` | `<list [CAPTURE] \| clear [CAPTURE] \| rebuild [CAPTURE]>` `--cache-dir` `--json` | Inspect, clear, or force-rebuild cached SQLite Indexes; `list CAPTURE` (or `-f`) shows only that Capture's entry |

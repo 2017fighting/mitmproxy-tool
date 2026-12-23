@@ -35,6 +35,7 @@ mitm-inspect cookies <file.mitm> --host api.example.com
   1. **Server `Set-Cookie`** (sliding-TTL refreshes deduplicated to earliest issuance `#ID` with refresh count and value transitions),
   2. **JS-written** (linked to the originating prior response body/HTML field), and
   3. **Pre-existing / client-generated** (annotated with decoded tags such as `[jwt]`).
+- **Cross-host redirect/3DS chains:** use `mitm-inspect cookies <file.mitm> --flow 155..200` (or `--host-chain hostA,hostB`) for a chronological hop view: host, cookies set (`Set-Cookie` or JS-written with origin), cookies sent, `Domain`/`Path`/`SameSite`/`Partitioned` constraints, highlighted cookies carried across hosts, and third-party/`Partitioned` restriction notes. Noise hops are hidden and counted; `--json` returns `mode: "chain"`.
 - **Done when:** you know which cookies come from server `Set-Cookie`, which must be copied from prior API/HTML responses, and which are pre-existing browser or WAF state.
 
 ### 3. Walk key payloads as Skeletons (`show`)

@@ -478,6 +478,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Include only cookies for this host (repeatable or comma-separated).",
     )
     p_cookies.add_argument(
+        "--flow",
+        dest="flow_range",
+        default=None,
+        metavar="A..B",
+        help="Chain-scoped cross-host cookie hop view for a Flow ID range (e.g. 155..200).",
+    )
+    p_cookies.add_argument(
+        "--host-chain",
+        action="append",
+        default=[],
+        metavar="HOSTS",
+        help="Chain-scoped view for a comma-separated cross-host chain (e.g. shop.test,pay.adyen.com).",
+    )
+    p_cookies.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -1066,7 +1080,42 @@ def _handle_cookies(args: argparse.Namespace) -> int:
     assert capture_path is not None
 
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
-    options = CookiesOptions(hosts=_parse_host_list(args.host))
+    host_chain = _parse_host_list(args.host_chain)
+    per_host = _parse_host_list(args.host)
+
+    if args.flow_range is not None or host_chain:
+        if host_chain and per_host:
+            raise UsageError("--host-chain cannot be combined with --host")
+        from mitm_inspect.cookies import (
+            CookieChainOptions,
+            cookie_chain_to_dict,
+            format_cookie_chain_text,
+            parse_flow_range,
+            query_cookie_chain,
+        )
+
+        flow_start: int | None = None
+        flow_end: int | None = None
+        if args.flow_range is not None:
+            flow_start, flow_end = parse_flow_range(args.flow_range)
+        chain_options = CookieChainOptions(
+            flow_start=flow_start,
+            flow_end=flow_end,
+            hosts=host_chain or per_host,
+            host_chain=host_chain,
+        )
+        conn = open_db(idx.db_path, read_only=True)
+        try:
+            chain_report = query_cookie_chain(conn, chain_options)
+        finally:
+            conn.close()
+        if args.as_json:
+            print(json.dumps(cookie_chain_to_dict(chain_report), ensure_ascii=False))
+        else:
+            print(format_cookie_chain_text(chain_report, display_file=str(capture_path)))
+        return 0
+
+    options = CookiesOptions(hosts=per_host)
 
     conn = open_db(idx.db_path, read_only=True)
     try:
