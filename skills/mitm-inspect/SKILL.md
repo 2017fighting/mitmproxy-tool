@@ -98,5 +98,5 @@ mitm-inspect search <file.mitm> <pattern> --host api.example.com
 
 - **Stateless file addressing:** positional `<file.mitm>`, `-f/--file <file.mitm>`, or `MITM_FILE` env var.
 - **Flow filtering:** `mitm-inspect flows <file.mitm> [--host H] [--url-pattern REGEX] [--method M] [--status 200|2xx|4xx|ERR] [--since ID] [--until ID] [--all] [--json]` lists matching Flows with the same default Noise filtering as `overview`.
-- **Cache management:** `mitm-inspect cache <list|clear|rebuild> [file.mitm]` (override cache directory with `--cache-dir` or `MITM_ANALYZER_CACHE_DIR`).
+- **Cache management:** `mitm-inspect cache <list|clear|rebuild> [file.mitm]` (`cache list <file.mitm>` shows only that Capture's Index; omit it to list all; override cache directory with `--cache-dir` or `MITM_ANALYZER_CACHE_DIR`).
 - **Full flags:** run `mitm-inspect <command> --help` instead of guessing options.

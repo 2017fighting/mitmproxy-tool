@@ -13,6 +13,7 @@ from typing import Any
 from mitm_inspect import __version__
 from mitm_inspect.cache import (
     clear_cache,
+    compute_capture_fingerprint,
     ensure_index,
     list_cache,
     resolve_cache_dir,
@@ -320,8 +321,17 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_shared_flags(p_cache, suppress_defaults=True)
     cache_sub = p_cache.add_subparsers(dest="cache_action", metavar="ACTION")
 
-    p_cache_list = cache_sub.add_parser("list", help="List cached Indexes.")
+    p_cache_list = cache_sub.add_parser(
+        "list", help="List cached Indexes, or the Index for one Capture."
+    )
     _add_shared_flags(p_cache_list, suppress_defaults=True)
+    p_cache_list.add_argument(
+        "file_pos",
+        nargs="?",
+        default=None,
+        metavar="CAPTURE",
+        help="Only show the cached Index for this .mitm Capture (default: list all).",
+    )
     p_cache_list.add_argument("--json", dest="as_json", action="store_true")
 
     p_cache_clear = cache_sub.add_parser(
@@ -841,7 +851,27 @@ def _handle_cache(args: argparse.Namespace) -> int:
     if action == "list":
         from mitm_inspect.overview import format_bytes
 
+        target = resolve_capture_path(
+            getattr(args, "file_pos", None),
+            getattr(args, "file_flag", None),
+            allow_env=False,
+            required=False,
+        )
         entries = list_cache(cache_dir)
+        if target is not None:
+            target_resolved = target.expanduser().resolve()
+            target_key: str | None = None
+            if target_resolved.is_file():
+                target_key = compute_capture_fingerprint(target_resolved).cache_key
+            entries = [
+                e
+                for e in entries
+                if (target_key is not None and e.cache_key == target_key)
+                or (
+                    e.meta is not None
+                    and Path(e.meta.source_path).expanduser().resolve() == target_resolved
+                )
+            ]
         if as_json:
             payload: dict[str, Any] = {
                 "cache_dir": str(cache_dir),
@@ -863,7 +893,10 @@ def _handle_cache(args: argparse.Namespace) -> int:
             return 0
 
         if not entries:
-            print(f"Cache directory: {cache_dir} (empty)")
+            if target is not None:
+                print(f"Cache directory: {cache_dir} | no cached Index for {target}")
+            else:
+                print(f"Cache directory: {cache_dir} (empty)")
             return 0
 
         total_bytes = sum(e.index_size_bytes for e in entries)

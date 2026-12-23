@@ -75,7 +75,7 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 | `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |
 | `ws` | `<CAPTURE> <ID>` `--all-frames` `--limit` `--offset` `--json` | Inspect WebSocket frames with repeated heartbeat collapsing (`×N`) and text/JSON/SignalR decoding |
 | `export` | `<CAPTURE> <ID>` `--side req\|resp` `-o/--output PATH` `--json` | Write a Flow's decoded raw body to disk (`-o` or auto temp file) |
-| `cache` | `<list \| clear [CAPTURE] \| rebuild [CAPTURE]>` `--cache-dir` `--json` | Inspect, clear, or force-rebuild cached SQLite Indexes |
+| `cache` | `<list [CAPTURE] \| clear [CAPTURE] \| rebuild [CAPTURE]>` `--cache-dir` `--json` | Inspect, clear, or force-rebuild cached SQLite Indexes; `list CAPTURE` (or `-f`) shows only that Capture's entry |
 
 ## Agent Skill registration
 
