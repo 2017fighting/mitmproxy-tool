@@ -11,7 +11,7 @@ Tip: export `MITM_FILE=/path/to/capture.mitm` (or pass `<file.mitm>` positionall
 
 ## 5-Step Progressive Reverse-Engineering Playbook
 
-Follow these steps in order. Do not skip ahead to raw dumps before completing the earlier steps.
+Follow these steps in order. Do not skip ahead to raw payloads before completing the earlier steps.
 
 ### 1. Scope traffic (`overview`)
 

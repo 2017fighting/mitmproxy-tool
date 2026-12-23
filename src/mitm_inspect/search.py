@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sqlite3
 import zlib
 from dataclasses import dataclass
@@ -85,6 +86,8 @@ class SearchReport:
     total_matches: int
     hidden_noise_matches: int
     matches: tuple[SearchMatch, ...]
+    regex: bool = False
+    case_sensitive: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,51 +130,84 @@ def _looks_like_regex(pattern: str) -> bool:
     return _REGEX_INDICATOR_RE.search(pattern) is not None
 
 
+_REGEX_LEFT_DELIMS = frozenset("_-/:= \"' ,;@~`#%&!<>")
+_REGEX_AFTER_FORBIDDEN = frozenset("\\[(?*+{")
+
+
 def _extract_regex_fts_prefilter(pattern: str) -> str | None:
     """Best-effort FTS5 pre-filter for regex patterns with unambiguous literal anchors.
 
-    Only returns a query when the literal token MUST appear in every match (no top-level
-    alternation `|` and not followed by `?`, `*`, or `{0,...}`). Returns None when unsafe.
+    Only returns a query when a literal token MUST begin an FTS5 token in every regex
+    match: no top-level alternation `|`, explicit left boundary (`^`, `\\b`, `\\A`, or a
+    literal non-word delimiter — never bare pattern start), and no quantifier on the
+    token itself. Returns None when no guaranteed boundary anchor exists.
     """
-    if "|" in pattern:
+    if not pattern or "|" in pattern:
         return None
-    # Split out bracketed classes and parenthesized groups so we only inspect top-level literals.
-    cleaned = re.sub(r"\[[^\]]*\]", " ", pattern)
-    cleaned = re.sub(r"\([^)]*\)", " ", cleaned)
-    cleaned = re.sub(r"\\[a-zA-Z]", " ", cleaned)
-    # Remove any character/token immediately followed by optional quantifier (?, *, {0,...})
-    cleaned = re.sub(r"[A-Za-z0-9]+(?=[?*])", " ", cleaned)
-    cleaned = re.sub(r"[A-Za-z0-9]+(?=\{0)", " ", cleaned)
-    # Extract alphanumeric runs of length >= 4 that aren't immediately adjacent to regex metas
+
+    n = len(pattern)
+    i = 0
+    in_class = False
+    paren_depth = 0
+    runs: list[tuple[int, int, str]] = []
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+            continue
+        if ch.isascii() and ch.isalnum():
+            j = i
+            while j < n and pattern[j].isascii() and pattern[j].isalnum():
+                j += 1
+            if paren_depth == 0:
+                runs.append((i, j, pattern[i:j]))
+            i = j
+            continue
+        i += 1
+
     candidates: list[str] = []
-    for m in re.finditer(r"(?<![\\A-Za-z0-9])([A-Za-z0-9]{4,})(?![?*+{A-Za-z0-9])", cleaned):
-        tok = m.group(1)
-        # Check if inside the original pattern this token isn't immediately preceded/followed by optional meta
-        if tok in pattern:
+    for start, end, tok in runs:
+        if len(tok) < 4:
+            continue
+        escaped_boundary = start >= 2 and pattern[start - 2 : start] in ("\\b", "\\A")
+        if end < n and (pattern[end].isalnum() or pattern[end] == "_"):
+            continue
+        if not escaped_boundary and start > 0 and (pattern[start - 1].isalnum() or pattern[start - 1] == "_"):
+            continue
+        if end < n and pattern[end] in _REGEX_AFTER_FORBIDDEN:
+            continue
+        if start == 0:
+            # Unanchored regexes can match `tok` as an infix of a larger FTS token.
+            continue
+        prev = pattern[start - 1]
+        if escaped_boundary or prev == "^":
             candidates.append(tok)
+        elif prev in _REGEX_LEFT_DELIMS:
+            # Reject group syntax such as `(?:token)` where `:` is not literal match text.
+            if start >= 2 and pattern[start - 2] == "?" and pattern[start - 3 : start - 1] == "(?":
+                continue
+            candidates.append(tok)
+
     if not candidates:
         return None
-    # Use the longest unambiguous token as a prefix-capable FTS5 pre-filter
-    # (only if it stands as a full token boundary in regex — i.e., NOT immediately attached to \w or [A-Z])
-    best_tokens: list[str] = []
-    for tok in candidates:
-        idx = pattern.find(tok)
-        before_ok = idx == 0 or pattern[idx - 1] in ("_", "-", "/", ":", "=", '"', "'", " ", "^")
-        after_idx = idx + len(tok)
-        after_ok = after_idx == len(pattern) or pattern[after_idx] not in (
-            "\\",
-            "[",
-            "(",
-            "?",
-            "*",
-            "+",
-            "{",
-        )
-        if before_ok and after_ok:
-            best_tokens.append(tok)
-    if not best_tokens:
-        return None
-    longest = max(best_tokens, key=len)
+    longest = max(candidates, key=len)
     return f'"{longest}"*'
 
 
@@ -480,16 +516,24 @@ def query_search(
 
     if mode == "regex":
         fts_query = _extract_regex_fts_prefilter(pattern)
+        rows = _fetch_fts_candidates(
+            conn,
+            fts_query=fts_query,
+            include_noise=options.include_noise,
+            hosts=options.hosts,
+            side=options.side,
+        )
     else:
-        fts_query = build_fts_phrase_query(pattern, prefix_last=True)
+        # Exact substring semantics for keyword search (FTS5 prefix lookup misses infix matches).
+        fts_query = None
+        rows = _fetch_fts_candidates(
+            conn,
+            fts_query=None,
+            include_noise=options.include_noise,
+            hosts=options.hosts,
+            side=options.side,
+        )
 
-    rows = _fetch_fts_candidates(
-        conn,
-        fts_query=fts_query,
-        include_noise=options.include_noise,
-        hosts=options.hosts,
-        side=options.side,
-    )
     large_noise = (
         _fetch_large_noise_bodies(conn, hosts=options.hosts, side=options.side)
         if options.include_noise
@@ -503,53 +547,37 @@ def query_search(
         case_sensitive=options.case_sensitive,
     )
 
-    # Infix/punctuation fallback for literal keyword queries when FTS5 prefix lookup found 0 hits
-    if mode == "keyword" and not matches and fts_query is not None:
-        all_scope_rows = _fetch_fts_candidates(
-            conn,
-            fts_query=None,
-            include_noise=options.include_noise,
-            hosts=options.hosts,
-            side=options.side,
-        )
-        matches = _collect_matches(
-            all_scope_rows,
-            large_noise,
-            pattern=pattern,
-            compiled_re=None,
-            case_sensitive=options.case_sensitive,
-        )
-
     hidden_noise = 0
     if not options.include_noise:
-        if fts_query is not None:
-            # Fast approximate/exact count of hidden Noise FTS5 hits (plus optional large-body hint)
-            noise_clauses, noise_params = _build_flow_filters(
-                include_noise=True,
-                hosts=options.hosts,
-                side=options.side,
-                side_col="s.side",
+        noise_rows = _fetch_fts_candidates(
+            conn,
+            fts_query=None,
+            include_noise=True,
+            hosts=options.hosts,
+            side=options.side,
+            only_noise=True,
+        )
+        hidden_noise = sum(
+            1
+            for r in noise_rows
+            if _match_in_content(
+                str(r["content"]),
+                pattern=pattern,
+                compiled_re=compiled_re,
+                case_sensitive=options.case_sensitive,
             )
-            noise_clauses.insert(0, "search_fts MATCH ?")
-            noise_params.insert(0, fts_query)
-            noise_clauses.append("f.is_noise = 1")
-            hidden_noise = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM search_fts s JOIN flows f ON f.id = s.flow_id "
-                    "WHERE " + " AND ".join(noise_clauses),
-                    noise_params,
-                ).fetchone()[0]
-            )
-            # If FTS5 found 0 noise hits and Signal also found 0 hits, check large noise bodies too
-            if hidden_noise == 0 and not matches:
-                for _, txt in _fetch_large_noise_bodies(conn, hosts=options.hosts, side=options.side):
-                    if _match_in_content(
-                        txt,
-                        pattern=pattern,
-                        compiled_re=compiled_re,
-                        case_sensitive=options.case_sensitive,
-                    ) is not None:
-                        hidden_noise += 1
+            is not None
+        )
+        # If FTS5-indexed Noise found 0 hits and Signal also found 0 hits, check large noise bodies too
+        if hidden_noise == 0 and not matches:
+            for _, txt in _fetch_large_noise_bodies(conn, hosts=options.hosts, side=options.side):
+                if _match_in_content(
+                    txt,
+                    pattern=pattern,
+                    compiled_re=compiled_re,
+                    case_sensitive=options.case_sensitive,
+                ) is not None:
+                    hidden_noise += 1
 
     total_matches = len(matches)
     sliced = tuple(matches[: options.limit]) if options.limit > 0 else ()
@@ -563,6 +591,8 @@ def query_search(
         total_matches=total_matches,
         hidden_noise_matches=hidden_noise,
         matches=sliced,
+        regex=options.regex,
+        case_sensitive=options.case_sensitive,
     )
 
 
@@ -605,9 +635,19 @@ def format_search_text(report: SearchReport, *, display_file: str) -> str:
             f"Narrow with --host/--side or pass --limit {report.total_matches}."
         )
     if not report.include_noise and report.hidden_noise_matches > 0:
+        cmd_parts = ["mitm-inspect", "search", shlex.quote(display_file), shlex.quote(report.pattern)]
+        for host in report.hosts:
+            cmd_parts.extend(["--host", shlex.quote(host)])
+        if report.side:
+            cmd_parts.extend(["--side", report.side])
+        if report.regex:
+            cmd_parts.append("--regex")
+        if report.case_sensitive:
+            cmd_parts.append("--case-sensitive")
+        cmd_parts.append("--all")
         footer.append(
             f"Hidden: {report.hidden_noise_matches} Noise match(es). "
-            f"Include with: mitm-inspect search {display_file} {report.pattern!r} --all"
+            f"Include with: {' '.join(cmd_parts)}"
         )
     if footer:
         lines.append("")
@@ -655,7 +695,7 @@ def search_to_dict(report: SearchReport) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Reusable structural value-origin helpers (shared by `cookies` and Ticket 07 `trace`)
+# Reusable structural value-origin helpers (shared by `cookies` and `trace`)
 # ---------------------------------------------------------------------------
 
 
@@ -757,7 +797,7 @@ def find_value_in_artifact(
             for k, v in qparams.items():
                 if v == target:
                     return f"{locator}?{k}", None
-        if obj.get("target_url") == target:
+        if obj.get("url") == target:
             return locator, None
         return None
 

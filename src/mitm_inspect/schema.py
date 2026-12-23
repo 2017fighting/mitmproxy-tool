@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import os
 import sqlite3
 import zlib
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from mitm_inspect.errors import UsageError
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 FTS_NOISE_BODY_MAX_BYTES = 65536
 
 SCHEMA_DDL = """
@@ -166,14 +167,26 @@ class ExtractedArtifact:
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Create all Index tables and indexes on a fresh SQLite database."""
+    """Create all Index tables and indexes on a fresh SQLite Index."""
     conn.executescript(SCHEMA_DDL)
 
 
+_URI_SAFE_BYTES = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/"
+)
+
+
+def _sqlite_file_uri(path: Path, *, query: str) -> str:
+    """Build a percent-encoded SQLite `file:` URI without importing `urllib`."""
+    raw = os.fsencode(path.resolve())
+    encoded = "".join(chr(b) if b in _URI_SAFE_BYTES else f"%{b:02X}" for b in raw)
+    return f"file://{encoded}?{query}"
+
+
 def open_db(db_path: Path, *, read_only: bool = True) -> sqlite3.Connection:
-    """Open an Index SQLite database with Row factory enabled."""
+    """Open a SQLite connection to an Index with Row factory enabled."""
     if read_only:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(_sqlite_file_uri(db_path, query="mode=ro"), uri=True)
     else:
         conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -181,7 +194,7 @@ def open_db(db_path: Path, *, read_only: bool = True) -> sqlite3.Connection:
 
 
 def read_meta(conn: sqlite3.Connection) -> IndexMeta | None:
-    """Read the single metadata row from an open Index database, or None if invalid."""
+    """Read the single metadata row from an open Index, or None if invalid."""
     try:
         row = conn.execute(
             "SELECT schema_version, source_path, source_size, source_mtime_ns, "

@@ -152,7 +152,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # 3. body <file> <id>
     p_body = subparsers.add_parser(
         "body",
-        help="Inspect, drill (--path), list keys (--keys), or dump (--raw) a Flow body.",
+        help="Inspect, drill (--path), list keys (--keys), or output raw (--raw) a Flow body.",
     )
     _add_shared_flags(p_body, suppress_defaults=True)
     p_body.add_argument(
@@ -275,17 +275,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cache_rebuild.add_argument("file_pos", nargs="?", default=None, metavar="CAPTURE")
     p_cache_rebuild.add_argument("--json", dest="as_json", action="store_true")
 
-    # 3. ws
+    # 6. ws
     p_ws = subparsers.add_parser(
         "ws",
         help="Inspect WebSocket frames (collapses heartbeats and decodes text/JSON/SignalR).",
     )
     _add_shared_flags(p_ws, suppress_defaults=True)
     p_ws.add_argument(
-        "ws_args",
-        nargs="+",
-        metavar="ARG",
-        help="Capture file and Flow ID (`<file> <id>`), or just `<id>` when using -f/MITM_FILE.",
+        "pos1",
+        metavar="CAPTURE_OR_ID",
+        help="Capture file path (when followed by ID), or Flow ID when using -f or MITM_FILE.",
+    )
+    p_ws.add_argument(
+        "pos2",
+        nargs="?",
+        default=None,
+        metavar="ID",
+        help="Flow ID (e.g. 154 or #154).",
     )
     p_ws.add_argument(
         "--all-frames",
@@ -541,8 +547,8 @@ def _handle_overview(args: argparse.Namespace) -> int:
         query_overview,
     )
 
-    if args.limit < 0:
-        raise UsageError("--limit must be >= 0")
+    if args.limit < 1:
+        raise UsageError("--limit must be >= 1")
     if args.offset < 0:
         raise UsageError("--offset must be >= 0")
 
@@ -680,27 +686,7 @@ def _handle_ws(args: argparse.Namespace) -> int:
     if args.offset < 0:
         raise UsageError("--offset must be >= 0")
 
-    ws_args: list[str] = list(args.ws_args)
-    if len(ws_args) == 1:
-        file_pos: str | None = None
-        raw_id = ws_args[0]
-    elif len(ws_args) == 2:
-        file_pos = ws_args[0]
-        raw_id = ws_args[1]
-    else:
-        raise UsageError(
-            "Expected [<capture.mitm>] <flow_id> positional arguments for `ws`."
-        )
-
-    capture_path = resolve_capture_path(
-        file_pos,
-        getattr(args, "file_flag", None),
-        allow_env=True,
-        required=True,
-    )
-    assert capture_path is not None
-    flow_id = parse_flow_id(raw_id)
-
+    capture_path, flow_id = resolve_capture_and_flow_id(args)
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
 
     options = WsOptions(
@@ -795,7 +781,7 @@ def _handle_cache(args: argparse.Namespace) -> int:
                 )
             )
         else:
-            print(f"Cleared {len(removed)} cached index file(s) from {cache_dir}.")
+            print(f"Cleared {len(removed)} cached Index(es) from {cache_dir}.")
         return 0
 
     if action == "rebuild":

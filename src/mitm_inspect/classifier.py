@@ -134,8 +134,6 @@ _SOFT404_HTML_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FORM_TAG_RE = re.compile(r"<form\b", re.IGNORECASE)
-
 _CACHE_BUSTER_PARAMS = frozenset(
     {"_", "t", "ts", "timestamp", "cb", "cachebuster", "rand", "rnd", "nocache", "_t"}
 )
@@ -182,7 +180,6 @@ class FlowClassification:
     noise_reason: str | None = None
     fingerprint: str | None = None
     redirect_parent_id: int | None = None
-    html_form_count: int = 0
 
 
 def _mime_only(content_type: str | None) -> str:
@@ -292,13 +289,6 @@ def _is_html_response(item: FlowClassificationInput) -> bool:
     return "html" in _mime_only(item.resp_content_type)
 
 
-def _count_html_forms(item: FlowClassificationInput) -> int:
-    if not _is_html_response(item) or not item.resp_body_bytes:
-        return 0
-    text = item.resp_body_bytes.decode("utf-8", errors="replace")
-    return len(_FORM_TAG_RE.findall(text))
-
-
 def _normalize_query_for_fp(query: str) -> str:
     if not query:
         return ""
@@ -398,7 +388,6 @@ def classify_flows(items: list[FlowClassificationInput]) -> list[FlowClassificat
 
     for idx, item in enumerate(items):
         res = results[idx]
-        res.html_form_count = _count_html_forms(item)
         res.fingerprint = _compute_fingerprint(item)
 
         if item.flow_type in ("tcp", "other"):

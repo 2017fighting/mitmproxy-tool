@@ -7,9 +7,9 @@ SQLite Index queries can decode protocol layers and nested blobs.
 from __future__ import annotations
 
 import base64
-import gzip
 import json
 import re
+import zlib
 from dataclasses import dataclass
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, unquote
@@ -209,6 +209,29 @@ def _looks_like_base64_candidate(value: str) -> bool:
     return classes >= 2
 
 
+def _decompress_gzip_bounded(data: bytes, *, max_bytes: int) -> bytes | None:
+    """Decompress a gzip stream with a strict output cap (prevents zip-bomb OOM)."""
+    remaining = data
+    chunks: list[bytes] = []
+    total = 0
+    while remaining:
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            chunk = decomp.decompress(remaining, max_bytes - total + 1)
+        except zlib.error:
+            return None
+        if decomp.unconsumed_tail:
+            return None
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+        if not decomp.eof:
+            return None
+        remaining = decomp.unused_data
+    return b"".join(chunks)
+
+
 def _try_decode_base64_layer(raw: str, raw_bytes: int) -> DecodedBlob | None:
     if not _looks_like_base64_candidate(raw):
         return None
@@ -229,13 +252,11 @@ def _try_decode_base64_layer(raw: str, raw_bytes: int) -> DecodedBlob | None:
     used_gzip = False
     payload_bytes = decoded_bytes
     if decoded_bytes.startswith(_GZIP_MAGIC):
-        try:
-            decompressed = gzip.decompress(decoded_bytes)
-            if len(decompressed) <= _MAX_DECOMPRESS_BYTES:
-                payload_bytes = decompressed
-                used_gzip = True
-        except Exception:
+        decompressed = _decompress_gzip_bounded(decoded_bytes, max_bytes=_MAX_DECOMPRESS_BYTES)
+        if decompressed is None:
             return None
+        payload_bytes = decompressed
+        used_gzip = True
 
     text = _is_valid_strict_utf8_text(payload_bytes)
     if text is None:

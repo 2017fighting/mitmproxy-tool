@@ -1,6 +1,6 @@
 # mitm-inspect
 
-`mitm-inspect` is a standalone Python CLI tool and companion Agent Skill for analyzing native `mitmproxy` `.mitm` captures without overflowing LLM context windows. It indexes each capture once into a local SQLite cache (with FTS5) so repeated queries run in milliseconds with zero `mitmproxy` import overhead. Built for AI agents and engineers reverse-engineering HTTP/HTTPS and WebSocket business workflows.
+`mitm-inspect` is a standalone Python CLI tool and companion Agent Skill for analyzing native `mitmproxy` `.mitm` captures without overflowing LLM context windows. It indexes each capture once into a local SQLite Index (with FTS5) so repeated queries run in milliseconds with zero `mitmproxy` import overhead. Built for AI agents and engineers reverse-engineering HTTP/HTTPS and WebSocket business workflows.
 
 ## Requirements
 
@@ -68,7 +68,7 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 | --- | --- | --- |
 | `overview` | `[CAPTURE]` `--host` `--exclude-host` `--all` `--include-static` `--limit` `--offset` `--json` | Full Host Summary Table and compact chronological Signal timeline (80-row default cap) |
 | `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints |
-| `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, extract HTML/3DS forms & JS state, or dump raw decoded bodies |
+| `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, extract HTML/3DS forms & JS state, or output raw decoded bodies |
 | `search` | `<CAPTURE> <PATTERN>` `--host` `--side req\|resp` `--all` `--limit` `--regex`/`-E` `--case-sensitive` `--json` | Fast SQLite FTS5 and regex search across URLs, headers, bodies, WebSocket frames, and decoded artifacts |
 | `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME)` `--side req\|resp` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers |
 | `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |

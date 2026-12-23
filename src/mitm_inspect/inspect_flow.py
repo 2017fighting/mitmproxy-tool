@@ -17,6 +17,7 @@ from mitm_inspect.errors import (
     PathResolutionError,
     UsageError,
 )
+from mitm_inspect.html_extract import extract_html
 from mitm_inspect.overview import format_bytes
 from mitm_inspect.path_drill import format_path_prefix, resolve_path
 from mitm_inspect.schema import BodyRecord, ExtractedArtifact, read_artifacts, read_body
@@ -31,6 +32,7 @@ from mitm_inspect.skeleton import (
     build_html_skeleton,
     build_json_skeleton,
     cap_string_value,
+    fit_lines_preserving_ends,
 )
 
 _REQ_BOILERPLATE_EXACT = frozenset(
@@ -1202,28 +1204,11 @@ def _build_keys_view(
         entries.append({"type": t_str, "value": target})
         lines.append(f"Scalar ({t_str}): {val_s}")
 
-    rendered = "\n".join(lines)
-    if len(rendered.encode("utf-8")) > max_bytes and len(lines) > 4:
-        # Preserve head + tail lines when listing hundreds of keys/items
-        head = [lines[0]]
-        tail = [lines[-1]]
-        marker = "  ... (omitted to fit --max-bytes)"
-        lo, hi = 1, len(lines) - 2
-        while lo <= hi:
-            cand = "\n".join(head + [lines[lo], marker] + tail)
-            if len(cand.encode("utf-8")) <= max_bytes:
-                head.append(lines[lo])
-                lo += 1
-            else:
-                break
-            if lo <= hi:
-                cand = "\n".join(head + [marker, lines[hi]] + tail)
-                if len(cand.encode("utf-8")) <= max_bytes:
-                    tail.insert(0, lines[hi])
-                    hi -= 1
-                else:
-                    break
-        rendered = "\n".join(head + [marker] + tail)
+    rendered = fit_lines_preserving_ends(
+        lines,
+        max_bytes=max_bytes,
+        marker="  ... (omitted to fit --max-bytes)",
+    )
 
     view = BodyView(
         side=side,
@@ -1278,6 +1263,38 @@ def _build_html_extract_view(
             js_states.append(payload)
         elif art.kind == "js_redirect":
             js_redirects.append(payload)
+
+    # On-demand fallback for HTML bodies not persisted during index build (e.g. request-side HTML
+    # or Soft-404 pages skipped during indexing).
+    if not artifacts and body is not None and body.is_text:
+        text = body.text()
+        lower_text = text.lower()
+        if (
+            "html" in (content_type or "").lower()
+            or "<form" in lower_text
+            or "<input" in lower_text
+            or "<script" in lower_text
+            or lower_text.lstrip().startswith(("<!doctype", "<html"))
+        ):
+            ext = extract_html(text)
+            meta = {
+                "title": ext.title,
+                "raw_bytes": ext.raw_bytes,
+                "skipped_templates": {
+                    "count": ext.skipped_templates_count,
+                    "bytes": ext.skipped_templates_bytes,
+                    "ratio": round(ext.skipped_templates_ratio, 4),
+                },
+                "scripts": {
+                    "total": ext.scripts_total,
+                    "inline": ext.scripts_inline,
+                    "external": ext.scripts_external,
+                },
+            }
+            forms = [form.to_dict() for form in ext.forms]
+            standalone_inputs = [inp.to_dict() for inp in ext.standalone_inputs]
+            js_states = [state.to_dict() for state in ext.js_states]
+            js_redirects = [redir.to_dict() for redir in ext.js_redirects]
 
     size_dec = body.size_dec if body is not None else 0
     extraction_dict: dict[str, Any] = {

@@ -9,11 +9,12 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shlex
 import sqlite3
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlsplit
 
 from mitm_inspect.auto_decode import (
@@ -153,6 +154,8 @@ class TraceReport:
     hidden_noise_consumers: int
     include_noise_consumers: bool
     sub_traces: tuple[SubFieldTrace, ...] = ()
+    target_locator_kind: str | None = None
+    target_locator_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1226,11 +1229,15 @@ def _group_consumers(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_with_autodecode(data: Any, expr: str) -> Any:
-    """Resolve `expr` against `data`, auto-decoding intermediate Base64/JWT/URL strings."""
-    tokens = parse_path(expr)
+def _resolve_tokens_with_autodecode(
+    data: Any,
+    tokens: Sequence[Any],
+    *,
+    expr: str,
+) -> Any:
+    """Resolve pre-parsed `tokens` against `data`, auto-decoding intermediate strings."""
     current = data
-    for idx, tok in enumerate(tokens):
+    for tok in tokens:
         if isinstance(current, str):
             blob = decode_value(current)
             if blob is not None:
@@ -1258,6 +1265,32 @@ def _resolve_with_autodecode(data: Any, expr: str) -> Any:
                 raise PathResolutionError(f"Cannot slice non-list while resolving {expr!r}")
             current = current[slice(tok.start, tok.stop, tok.step)]
     return current
+
+
+def _format_tokens_path(tokens: Sequence[Any]) -> str:
+    """Render parsed path tokens back into a compact path expression."""
+    parts: list[str] = []
+    for tok in tokens:
+        if isinstance(tok, KeyToken):
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", tok.key):
+                parts.append(f".{tok.key}")
+            else:
+                parts.append(f"[{tok.key!r}]")
+        elif isinstance(tok, IndexToken):
+            parts.append(f"[{tok.index}]")
+        elif isinstance(tok, SliceToken):
+            start_s = "" if tok.start is None else str(tok.start)
+            stop_s = "" if tok.stop is None else str(tok.stop)
+            if tok.step is None:
+                parts.append(f"[{start_s}:{stop_s}]")
+            else:
+                parts.append(f"[{start_s}:{stop_s}:{tok.step}]")
+    return "".join(parts)
+
+
+def _resolve_with_autodecode(data: Any, expr: str) -> Any:
+    """Resolve `expr` against `data`, auto-decoding intermediate Base64/JWT/URL strings."""
+    return _resolve_tokens_with_autodecode(data, parse_path(expr), expr=expr)
 
 
 def _extract_field_from_side(
@@ -1302,10 +1335,11 @@ def _extract_field_from_side(
                 if len(tokens) == 1:
                     return ff.value, f"#{meta.id} {side}.form {ff.name}", ff.decoded
                 if ff.decoded is not None:
-                    sub_expr = field_expr.lstrip(".")
-                    sub_expr = sub_expr[len(tokens[0].key) :]
+                    sub_expr = _format_tokens_path(tokens[1:])
                     try:
-                        sub_val = _resolve_with_autodecode(ff.decoded.decoded, sub_expr)
+                        sub_val = _resolve_tokens_with_autodecode(
+                            ff.decoded.decoded, tokens[1:], expr=field_expr
+                        )
                         if isinstance(sub_val, (str, int, float)) and not isinstance(sub_val, bool):
                             return (
                                 str(sub_val),
@@ -1324,9 +1358,11 @@ def _extract_field_from_side(
                 if len(tokens) == 1:
                     return mf.value, f"#{meta.id} {side}.multipart {mf.name}", mf.decoded
                 if mf.decoded is not None:
-                    sub_expr = field_expr.lstrip(".")[len(tokens[0].key) :]
+                    sub_expr = _format_tokens_path(tokens[1:])
                     try:
-                        sub_val = _resolve_with_autodecode(mf.decoded.decoded, sub_expr)
+                        sub_val = _resolve_tokens_with_autodecode(
+                            mf.decoded.decoded, tokens[1:], expr=field_expr
+                        )
                         if isinstance(sub_val, (str, int, float)) and not isinstance(sub_val, bool):
                             return (
                                 str(sub_val),
@@ -1611,6 +1647,8 @@ def _trace_single_value(
     options: TraceOptions,
     allow_unpack: bool = True,
     allow_noise_fallback: bool = True,
+    target_locator_kind: str | None = None,
+    target_locator_name: str | None = None,
 ) -> TraceReport:
     is_short = len(value) <= SHORT_VALUE_MAX_LEN
     variants = _build_variants(value)
@@ -1769,6 +1807,8 @@ def _trace_single_value(
         hidden_noise_consumers=hidden_noise,
         include_noise_consumers=options.include_noise_consumers,
         sub_traces=tuple(sub_traces),
+        target_locator_kind=target_locator_kind,
+        target_locator_name=target_locator_name,
     )
 
 
@@ -1795,6 +1835,8 @@ def query_trace(
             decoded_blob=blob,
             options=opts,
             allow_unpack=True,
+            target_locator_kind=locator.kind,
+            target_locator_name=locator.name,
         )
 
     if value is None or not value:
@@ -1923,10 +1965,24 @@ def format_trace_text(report: TraceReport, *, display_file: str) -> str:
             lines.extend(_format_report_body(st.report, indent="    "))
 
     if not report.include_noise_consumers and report.hidden_noise_consumers > 0:
+        cmd_parts = ["mitm-inspect", "trace", shlex.quote(display_file)]
+        if report.target_flow_id is not None and report.target_locator_kind:
+            cmd_parts.append(f"#{report.target_flow_id}")
+            cmd_parts.extend(
+                [
+                    f"--{report.target_locator_kind}",
+                    shlex.quote(report.target_locator_name or ""),
+                ]
+            )
+            if report.target_locator_kind != "query" and report.target_side:
+                cmd_parts.extend(["--side", report.target_side])
+        else:
+            cmd_parts.append(shlex.quote(report.value))
+        cmd_parts.append("--all")
         lines.append("")
         lines.append(
             f"Hidden: {report.hidden_noise_consumers} Noise consumer occurrence(s). "
-            f"Include with --all (e.g. mitm-inspect trace {display_file} ... --all)"
+            f"Include with: {' '.join(cmd_parts)}"
         )
 
     return "\n".join(lines)
