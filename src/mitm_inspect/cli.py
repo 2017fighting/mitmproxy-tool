@@ -397,6 +397,72 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON to stdout.",
     )
 
+    # 9. trace <file> (<value> | <id> --field/--cookie/--header/--query <name>)
+    p_trace = subparsers.add_parser(
+        "trace",
+        help="Trace dynamic parameter Provenance from origin across hops to downstream consumers.",
+    )
+    _add_shared_flags(p_trace, suppress_defaults=True)
+    p_trace.add_argument(
+        "pos1",
+        metavar="CAPTURE_OR_TARGET",
+        help="Capture file path (followed by VALUE or ID), or VALUE/ID when using -f or MITM_FILE.",
+    )
+    p_trace.add_argument(
+        "pos2",
+        nargs="?",
+        default=None,
+        metavar="TARGET",
+        help="Raw parameter value to trace, or Flow ID (154 / #154) when using a locator flag.",
+    )
+    loc_group = p_trace.add_mutually_exclusive_group()
+    loc_group.add_argument(
+        "--field",
+        dest="field_path",
+        default=None,
+        metavar="PATH",
+        help="Extract value from Flow body/artifact field path (supports dot/bracket & Base64/JWT drilling).",
+    )
+    loc_group.add_argument(
+        "--cookie",
+        dest="cookie_name",
+        default=None,
+        metavar="NAME",
+        help="Extract value from named Cookie (request) or Set-Cookie (response) on the Flow.",
+    )
+    loc_group.add_argument(
+        "--header",
+        dest="header_name",
+        default=None,
+        metavar="NAME",
+        help="Extract value from named HTTP header on the Flow.",
+    )
+    loc_group.add_argument(
+        "--query",
+        dest="query_name",
+        default=None,
+        metavar="NAME",
+        help="Extract value from named URL query parameter on the Flow.",
+    )
+    p_trace.add_argument(
+        "--side",
+        choices=("req", "resp"),
+        default=None,
+        help="Optional side override when extracting via --field/--cookie/--header.",
+    )
+    p_trace.add_argument(
+        "--all",
+        dest="show_all",
+        action="store_true",
+        help="Include Noise consumers (telemetry, static assets, etc.) in the Consumers list.",
+    )
+    p_trace.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output machine-readable JSON to stdout.",
+    )
+
     return parser
 
 
@@ -855,6 +921,66 @@ def _handle_cookies(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_trace(args: argparse.Namespace) -> int:
+    from mitm_inspect.trace import (
+        TraceLocator,
+        TraceOptions,
+        format_trace_text,
+        query_trace,
+        trace_to_dict,
+    )
+
+    capture_path, target = resolve_capture_and_pattern(args)
+    idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+    locator: TraceLocator | None = None
+    raw_value: str | None = None
+
+    if args.field_path is not None:
+        locator = TraceLocator(
+            flow_id=parse_flow_id(target),
+            kind="field",
+            name=str(args.field_path),
+            side=args.side,
+        )
+    elif args.cookie_name is not None:
+        locator = TraceLocator(
+            flow_id=parse_flow_id(target),
+            kind="cookie",
+            name=str(args.cookie_name),
+            side=args.side,
+        )
+    elif args.header_name is not None:
+        locator = TraceLocator(
+            flow_id=parse_flow_id(target),
+            kind="header",
+            name=str(args.header_name),
+            side=args.side,
+        )
+    elif args.query_name is not None:
+        locator = TraceLocator(
+            flow_id=parse_flow_id(target),
+            kind="query",
+            name=str(args.query_name),
+            side=args.side,
+        )
+    else:
+        raw_value = target
+
+    options = TraceOptions(include_noise_consumers=bool(args.show_all))
+    conn = open_db(idx.db_path, read_only=True)
+    try:
+        report = query_trace(conn, value=raw_value, locator=locator, options=options)
+    finally:
+        conn.close()
+
+    if args.as_json:
+        print(json.dumps(trace_to_dict(report), ensure_ascii=False))
+    else:
+        print(format_trace_text(report, display_file=str(capture_path)))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the `mitm-inspect` CLI and return a POSIX exit status code."""
     parser = _build_parser()
@@ -884,6 +1010,8 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_search(args)
         if args.command == "cookies":
             return _handle_cookies(args)
+        if args.command == "trace":
+            return _handle_trace(args)
         raise UsageError(f"Unknown command: {args.command}")
     except MitmInspectError as exc:
         print(f"Error: {exc}", file=sys.stderr)
