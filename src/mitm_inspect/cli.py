@@ -531,6 +531,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="Extract value from named URL query parameter on the Flow.",
     )
+    loc_group.add_argument(
+        "--all-fields",
+        dest="all_fields",
+        action="store_true",
+        help="Trace every non-constant leaf (JSON body fields, query params, cookies, custom headers) in one Flow.",
+    )
     p_trace.add_argument(
         "--side",
         choices=("req", "resp"),
@@ -542,6 +548,12 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="show_all",
         action="store_true",
         help="Include Noise consumers (telemetry, static assets, etc.) in the Consumers list.",
+    )
+    p_trace.add_argument(
+        "--max-bytes",
+        type=int,
+        default=4096,
+        help="Byte budget for the --all-fields provenance table (default: 4096).",
     )
     p_trace.add_argument(
         "--json",
@@ -1080,6 +1092,37 @@ def _handle_trace(args: argparse.Namespace) -> int:
 
     capture_path, target = resolve_capture_and_pattern(args)
     idx = _ensure_index_with_notice(capture_path, getattr(args, "cache_dir", None))
+
+    if args.all_fields:
+        from mitm_inspect.trace import (
+            AllFieldsOptions,
+            format_trace_all_fields_text,
+            query_trace_all_fields,
+            trace_all_fields_to_dict,
+        )
+
+        if args.max_bytes < 128:
+            raise UsageError("--max-bytes must be >= 128")
+        flow_id = parse_flow_id(target)
+        options = AllFieldsOptions(
+            side=args.side or "req",
+            max_bytes=int(args.max_bytes),
+        )
+        conn = open_db(idx.db_path, read_only=True)
+        try:
+            batch_report = query_trace_all_fields(
+                conn,
+                flow_id,
+                options=options,
+                display_file=str(capture_path),
+            )
+        finally:
+            conn.close()
+        if args.as_json:
+            print(json.dumps(trace_all_fields_to_dict(batch_report), ensure_ascii=False))
+        else:
+            print(format_trace_all_fields_text(batch_report, display_file=str(capture_path)))
+        return 0
 
     locator: TraceLocator | None = None
     raw_value: str | None = None

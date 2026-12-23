@@ -57,8 +57,11 @@ mitm-inspect trace <file.mitm> <#id> --field <path>
 mitm-inspect trace <file.mitm> <#id> --cookie <name>
 mitm-inspect trace <file.mitm> <#id> --header <name>
 mitm-inspect trace <file.mitm> <#id> --query <name>
+mitm-inspect trace <file.mitm> <#id> --all-fields --side req --json
 mitm-inspect trace <file.mitm> <raw-value>
 ```
+
+- **Batch provenance (`--all-fields`):** traces every non-constant leaf of one Flow in a single call — JSON body leaves, query params, named cookies, and custom headers — and renders a compact table (`LOCATOR | VALUE | ORIGIN | HOP CHAIN`) with each leaf's prior-Flow origin/locator + encoding hop chain, or `pre-existing` / `static JS`. Uses a depth limit and `--max-bytes` budget (default 4096) with hints; `--side` defaults to `req`; use `--json` for the full structured list.
 
 - **Tracing structured blobs:** passing `--field <blob>` for an encoded structured payload (such as a Base64/Base64url JSON 3DS parameter like `threeDSMethodData`, a JWT, or a URL-encoded JSON string) automatically decodes the blob and traces its inner dynamic fields across encoding boundaries (for example `[b64→json]` → `[b64url→json]`). You can also drill straight into an inner field with dotted syntax (such as `--field threeDSMethodData.threeDSServerTransID`).
 - **Container or missing `--field` paths:** `trace --field` traces scalar leaves. If the path is an object/array, the error lists child paths and suggests `body --keys --path <path>`; if the path is absent, the error lists available top-level keys for that side.

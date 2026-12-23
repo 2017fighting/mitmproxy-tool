@@ -52,6 +52,7 @@ mitm-inspect show #42
 
 # 4. Trace dynamic token, cookie, header, query, or structured-blob provenance
 mitm-inspect trace #42 --header x-csrf-token
+mitm-inspect trace #42 --all-fields
 
 # 5. Drill a JSON path or extract HTML forms/JS state
 mitm-inspect body #42 --path .data.items[0]
@@ -72,7 +73,7 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 | `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints; ERR Flows include full error string, elapsed, byte counts, and connection/TLS metadata with explicit missing-detail notes |
 | `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--schema` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, render a typed JSON schema tree (`--schema`: types, nullability, heterogeneous array variants grouped by discriminator/key-set with counts, required/optional fields, truncated samples, low-cardinality string enums; budget-safe downgrade + hints), extract HTML/3DS forms & JS state, or output raw decoded bodies |
 | `search` | `<CAPTURE> <PATTERN>` `--host` `--side req\|resp` `--all` `--limit` `--regex`/`-E` `--case-sensitive` `--json` | Fast SQLite FTS5 and regex search across URLs, headers, bodies, WebSocket frames, and decoded artifacts |
-| `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME)` `--side req\|resp` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers; container `--field` paths report child paths and missing paths list top-level keys |
+| `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME \| <ID> --all-fields)` `--side req\|resp` `--max-bytes` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers; container `--field` paths report child paths and missing paths list top-level keys; `--all-fields` batches every non-constant leaf (JSON body fields, query params, named cookies, custom headers) into one budget-safe table (`--side` defaults to `req`, `--max-bytes` default 4096) showing origin or `pre-existing` / `static JS` |
 | `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |
 | `ws` | `<CAPTURE> <ID>` `--all-frames` `--limit` `--offset` `--json` | Inspect WebSocket frames with repeated heartbeat collapsing (`×N`) and text/JSON/SignalR decoding |
 | `export` | `<CAPTURE> <ID>` `--side req\|resp` `-o/--output PATH` `--json` | Write a Flow's decoded raw body to disk (`-o` or auto temp file) |
