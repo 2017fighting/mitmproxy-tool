@@ -33,6 +33,12 @@ class FlowNotFoundError(MitmInspectError):
     exit_code: int = 1
 
 
+class PathResolutionError(MitmInspectError):
+    """Invalid or unresolvable JSON path expression during body drilling."""
+
+    exit_code: int = 1
+
+
 class NotWebSocketFlowError(MitmInspectError):
     """Requested Flow exists but is not a WebSocket Flow."""
 
