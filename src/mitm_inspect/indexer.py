@@ -22,6 +22,7 @@ from mitm_inspect.auto_decode import (
     decode_value,
 )
 from mitm_inspect.classifier import FlowClassificationInput, classify_flows
+from mitm_inspect.error_info import classify_error_category, extract_connection_metadata
 from mitm_inspect.errors import CaptureNotFoundError, CaptureReadError
 from mitm_inspect.html_extract import extract_html
 from mitm_inspect.schema import (
@@ -132,6 +133,8 @@ class _ExtractedFlow:
     req_body_bytes: bytes | None = None
     resp_body_bytes: bytes | None = None
     pending_html_resp_text: str | None = None
+    error_category: str | None = None
+    conn_json: str | None = None
 
 
 def _parse_content_type(content_type: str | None) -> tuple[str, str | None]:
@@ -790,6 +793,13 @@ def _extract_http_flow(
         elif "json" in resp_mime or resp_head.startswith(("{", "[")):
             _collect_json_body_artifacts("resp", resp_text, artifacts, decode_memo)
 
+    conn_meta = extract_connection_metadata(
+        getattr(flow, "client_conn", None), getattr(flow, "server_conn", None)
+    )
+    client_err = (conn_meta.get("client") or {}).get("error")
+    server_err = (conn_meta.get("server") or {}).get("error")
+    error_category = classify_error_category(error_msg, client_err, server_err)
+
     return _ExtractedFlow(
         file_seq=file_seq,
         mitm_uuid=sanitize_str(getattr(flow, "id", "")),
@@ -818,6 +828,8 @@ def _extract_http_flow(
         req_body_bytes=req_dec_bytes or None,
         resp_body_bytes=resp_dec_bytes or None,
         pending_html_resp_text=pending_html_resp_text,
+        error_category=error_category,
+        conn_json=json.dumps(conn_meta, ensure_ascii=False, separators=(",", ":")),
     )
 
 
@@ -857,6 +869,11 @@ def _extract_tcp_or_other_flow(flow: Any, file_seq: int, *, is_tcp: bool) -> _Ex
     if error_msg:
         tags.append(f"ERR:{_short_error(error_msg)}")
 
+    conn_meta = extract_connection_metadata(client_conn, server_conn)
+    client_err = (conn_meta.get("client") or {}).get("error")
+    server_err = (conn_meta.get("server") or {}).get("error")
+    error_category = classify_error_category(error_msg, client_err, server_err)
+
     return _ExtractedFlow(
         file_seq=file_seq,
         mitm_uuid=sanitize_str(getattr(flow, "id", "")),
@@ -882,6 +899,8 @@ def _extract_tcp_or_other_flow(flow: Any, file_seq: int, *, is_tcp: bool) -> _Ex
         cookies=[],
         ws_messages=[],
         artifacts=[],
+        error_category=error_category,
+        conn_json=json.dumps(conn_meta, ensure_ascii=False, separators=(",", ":")),
     )
 
 
@@ -1026,6 +1045,8 @@ def build_index_db(
                     cls.request_fingerprint,
                     cls.redirect_parent_id,
                     json.dumps(tags, ensure_ascii=False),
+                    item.error_category,
+                    item.conn_json,
                 )
             )
             if item.pretty_url:
@@ -1112,8 +1133,9 @@ def build_index_db(
                     "method, scheme, pretty_host, path, query, pretty_url, "
                     "status_code, error_msg, req_content_type, resp_content_type, "
                     "req_size_dec, resp_size_raw, resp_size_dec, is_noise, "
-                    "noise_reason, fingerprint, request_fingerprint, redirect_parent_id, feature_tags_json"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "noise_reason, fingerprint, request_fingerprint, redirect_parent_id, feature_tags_json, "
+                    "error_category, conn_json"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     flow_rows,
                 )
             if header_rows:

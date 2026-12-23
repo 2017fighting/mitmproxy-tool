@@ -64,6 +64,7 @@ class TimelineEntry:
     status_chain: tuple[int | None, ...] = ()
     resp_size_min: int | None = None
     duplicate_of: int | None = None
+    error_category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,7 @@ class _FlowRow:
     noise_reason: str | None
     fingerprint: str | None
     request_fingerprint: str | None
+    error_category: str | None
     redirect_parent_id: int | None
     feature_tags: tuple[str, ...]
 
@@ -164,6 +166,11 @@ def _single_entry(
         flow_ids=(row.id,),
         collapsed_kind=None,
         duplicate_of=duplicate_of,
+        error_category=(
+            row.error_category
+            if row.error_category is not None
+            else ("unknown" if _is_failure(row) else None)
+        ),
     )
 
 
@@ -186,6 +193,14 @@ def _collapse_group(
         min_sz = first.resp_size_dec
         max_sz = first.resp_size_dec
 
+    error_category = next(
+        (
+            (r.error_category if r.error_category is not None else "unknown")
+            for r in rows
+            if _is_failure(r)
+        ),
+        None,
+    )
     tags = list(first.feature_tags)
     if collapsed_kind == "polling" and "polling" not in tags:
         tags.append("polling")
@@ -209,6 +224,7 @@ def _collapse_group(
         collapsed_kind=collapsed_kind,
         resp_size_min=min_sz if min_sz != max_sz else None,
         duplicate_of=first.id if collapsed_kind == "duplicate" else None,
+        error_category=error_category,
     )
 
 
@@ -295,6 +311,11 @@ def _collapse_redirect_chain(hops: list[_FlowRow], base_ts: float) -> TimelineEn
         flow_ids=tuple(h.id for h in hops),
         collapsed_kind="redirect",
         status_chain=tuple(h.status_code for h in hops),
+        error_category=(
+            terminal.error_category
+            if terminal.error_category is not None
+            else ("unknown" if _is_failure(terminal) else None)
+        ),
     )
 
 
@@ -489,7 +510,8 @@ def query_overview(conn: sqlite3.Connection, options: OverviewOptions) -> Overvi
         SELECT
             id, flow_type, ts_start, method, status_code, error_msg,
             pretty_host, path, query, req_size_dec, resp_size_dec,
-            is_noise, noise_reason, fingerprint, request_fingerprint, redirect_parent_id, feature_tags_json
+            is_noise, noise_reason, fingerprint, request_fingerprint, error_category,
+            redirect_parent_id, feature_tags_json
         FROM flows
         {where_sql}
         ORDER BY id ASC
@@ -515,6 +537,9 @@ def query_overview(conn: sqlite3.Connection, options: OverviewOptions) -> Overvi
             fingerprint=str(r["fingerprint"]) if r["fingerprint"] is not None else None,
             request_fingerprint=(
                 str(r["request_fingerprint"]) if r["request_fingerprint"] is not None else None
+            ),
+            error_category=(
+                str(r["error_category"]) if r["error_category"] is not None else None
             ),
             redirect_parent_id=(
                 int(r["redirect_parent_id"]) if r["redirect_parent_id"] is not None else None
@@ -716,6 +741,7 @@ def overview_to_dict(report: OverviewReport) -> dict[str, Any]:
                 "status_chain": list(e.status_chain) if e.status_chain else None,
                 "duplicate_of": e.duplicate_of,
                 "error_msg": e.error_msg,
+                "error_category": e.error_category,
                 "host": e.host,
                 "path": e.path,
                 "req_size_dec": e.req_size_dec,

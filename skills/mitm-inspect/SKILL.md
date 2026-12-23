@@ -22,7 +22,7 @@ mitm-inspect overview <file.mitm> --host api.example.com,3ds.provider.com
 
 - Reads the full Host Summary Table and the **Noise**-filtered, collapsed chronological **Signal** timeline (static assets, telemetry, **Soft-404**s, probes, and polling collapsed; repeated identical method + URL + request-body **Flows** collapse as `×N [#a..#b]` with `[repeat]` and `duplicate_of` in `--json`; failures and retries preserved).
 - Use `--exclude-host <h>` to drop background hosts, `--offset`/`--limit` when more than 80 timeline rows exist, `--include-static` when checking static JS bundles, or `--all` to reveal all **Noise** **Flow**s.
-- **Done when:** you have the target business hosts, milestone **Flow** `#ID`s, any **Redirect Chain**s, WebSocket connections (`WS(Nf)`), and failed/retried **Flow**s.
+- **Done when:** you have the target business hosts, milestone **Flow** `#ID`s, any **Redirect Chain**s, WebSocket connections (`WS(Nf)`), and failed/retried **Flow**s. `overview --json` labels failures with a derivable `error_category` (`tcp_reset`, `timeout`, `tls`, `dns`, or `unknown`).
 - To enumerate matching calls directly (for example every `/api/payment/*` call or every `ERR` Flow), use `mitm-inspect flows <file.mitm> --url-pattern '/api/payment/' --status ERR`; `--host`, `--method`, `--status`, `--since`/`--until`, `--all`, and `--json` narrow the same Noise-filtered index.
 
 ### 2. Map session and auth state (`cookies`)
@@ -45,6 +45,7 @@ mitm-inspect show <file.mitm> <#id>
 
 - Inspects each milestone **Flow** within a `~4 KB` default budget (`--max-bytes` to adjust, `--all-headers` to show filtered boilerplate headers).
 - Renders smart JSON **Skeleton**s (surfacing tail keys and array discriminator values), caps oversized inline strings (such as embedded HTML), and annotates auto-decoded URL, form, multipart, and `[html-in-json]` payloads.
+- ERR **Flow**s add an `ERROR DETAIL:` block with the full recorded error string, elapsed time, request/response byte counts, and recorded client/server address, TLS version/cipher/subject, and ALPN; missing detail is labeled `not recorded in Capture`.
 - **Done when:** you have the ordered endpoint sequence, required headers, request/response schemas, and a list of every dynamic parameter needed to reproduce the workflow.
 
 ### 4. Lock dynamic parameter Provenance (`trace`)

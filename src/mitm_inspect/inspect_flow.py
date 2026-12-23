@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from mitm_inspect.auto_decode import decode_form_urlencoded, decode_multipart_bytes
+from mitm_inspect.error_info import classify_error_category
 from mitm_inspect.errors import (
     FlowNotFoundError,
     MitmInspectError,
@@ -119,6 +120,8 @@ class FlowInfo:
     resp_size_raw: int
     resp_size_dec: int
     feature_tags: tuple[str, ...]
+    error_category: str | None = None
+    connection: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -187,7 +190,7 @@ def load_flow_info(conn: sqlite3.Connection, flow_id: int) -> FlowInfo:
             id, mitm_uuid, flow_type, ts_start, ts_end, method, scheme,
             pretty_host, path, query, pretty_url, status_code, error_msg,
             req_content_type, resp_content_type, req_size_dec, resp_size_raw,
-            resp_size_dec, feature_tags_json
+            resp_size_dec, feature_tags_json, error_category, conn_json
         FROM flows
         WHERE id = ?
         """,
@@ -207,6 +210,15 @@ def load_flow_info(conn: sqlite3.Connection, flow_id: int) -> FlowInfo:
     ts_end = float(row["ts_end"]) if row["ts_end"] is not None else None
     duration_ms = round((ts_end - ts_start) * 1000.0, 1) if ts_end is not None else None
     tags = tuple(json.loads(row["feature_tags_json"] or "[]"))
+    connection: dict[str, Any] | None = None
+    raw_conn = row["conn_json"]
+    if raw_conn:
+        try:
+            parsed_conn = json.loads(raw_conn)
+            if isinstance(parsed_conn, dict) and parsed_conn:
+                connection = parsed_conn
+        except (json.JSONDecodeError, ValueError):
+            connection = None
 
     return FlowInfo(
         id=int(row["id"]),
@@ -230,6 +242,10 @@ def load_flow_info(conn: sqlite3.Connection, flow_id: int) -> FlowInfo:
         resp_size_raw=int(row["resp_size_raw"]),
         resp_size_dec=int(row["resp_size_dec"]),
         feature_tags=tags,
+        error_category=(
+            str(row["error_category"]) if row["error_category"] is not None else None
+        ),
+        connection=connection,
     )
 
 
@@ -559,6 +575,90 @@ def render_body_view(
     )
 
 
+_MISSING_DETAIL = "not recorded in Capture"
+
+
+def _is_err_flow(flow: FlowInfo) -> bool:
+    if flow.error_msg is not None:
+        return True
+    return flow.status_code is not None and flow.status_code >= 400
+
+
+def _flow_error_category(flow: FlowInfo) -> str | None:
+    if flow.error_category:
+        return flow.error_category
+    conn = flow.connection or {}
+    client_err = (conn.get("client") or {}).get("error")
+    server_err = (conn.get("server") or {}).get("error")
+    derived = classify_error_category(flow.error_msg, client_err, server_err)
+    if derived is not None:
+        return derived
+    return "unknown" if _is_err_flow(flow) else None
+
+
+def _format_error_detail_lines(flow: FlowInfo) -> list[str]:
+    if not _is_err_flow(flow):
+        return []
+    conn = flow.connection or {}
+    client = conn.get("client") or {}
+    server = conn.get("server") or {}
+
+    def _pick(field: str) -> str | None:
+        value = server.get(field)
+        if value:
+            return str(value)
+        value = client.get(field)
+        if value:
+            return str(value)
+        return None
+
+    lines = ["ERROR DETAIL:"]
+    if flow.error_msg is not None:
+        lines.append(f"  Error: {flow.error_msg}")
+    else:
+        lines.append(
+            f"  Error: {_MISSING_DETAIL} (HTTP status {flow.status_code})"
+        )
+    category = _flow_error_category(flow) or "unknown"
+    lines.append(f"  Category: {category}")
+
+    elapsed = (
+        f"{flow.duration_ms:.1f}ms" if flow.duration_ms is not None else _MISSING_DETAIL
+    )
+    lines.append(f"  Elapsed: {elapsed}")
+
+    lines.append(f"  Request bytes: {flow.req_size_dec} B")
+    resp_line = f"  Response bytes: {flow.resp_size_dec} B"
+    if flow.resp_size_raw and flow.resp_size_raw != flow.resp_size_dec:
+        resp_line += f" (wire {flow.resp_size_raw} B)"
+    lines.append(resp_line)
+
+    client_addr = client.get("address") or client.get("peername")
+    server_addr = server.get("address") or server.get("peername")
+    server_peer = server.get("peername")
+    if server_addr and server_peer and server_peer != server_addr:
+        server_display = f"{server_addr} (peer {server_peer})"
+    else:
+        server_display = server_addr or _MISSING_DETAIL
+    lines.append(f"  Client address: {client_addr or _MISSING_DETAIL}")
+    lines.append(f"  Server address: {server_display}")
+
+    lines.append(f"  TLS version: {_pick('tls_version') or _MISSING_DETAIL}")
+    lines.append(f"  TLS cipher: {_pick('cipher') or _MISSING_DETAIL}")
+    lines.append(f"  TLS subject: {_pick('subject') or _MISSING_DETAIL}")
+    lines.append(f"  ALPN: {_pick('alpn') or _MISSING_DETAIL}")
+    sni = _pick("sni")
+    if sni:
+        lines.append(f"  SNI: {sni}")
+    client_err = client.get("error")
+    server_err = server.get("error")
+    if client_err:
+        lines.append(f"  Client connection error: {client_err}")
+    if server_err:
+        lines.append(f"  Server connection error: {server_err}")
+    return lines
+
+
 def _format_show_preamble(
     flow: FlowInfo,
     req_headers: HeaderSummary,
@@ -584,8 +684,7 @@ def _format_show_preamble(
     lines.append(
         f"Flow #{flow.id} | +{flow.ts_rel_s:.1f}s | {flow.method} {url_display} -> {status_str} ({dur_str}){tags_str}"
     )
-    if flow.error_msg and flow.status_code is not None:
-        lines.append(f"Error: {flow.error_msg}")
+    lines.extend(_format_error_detail_lines(flow))
 
     size_line = f"Sizes: req {format_bytes(flow.req_size_dec)} -> resp {format_bytes(flow.resp_size_dec)}"
     if flow.resp_size_raw and flow.resp_size_raw != flow.resp_size_dec:
@@ -1036,11 +1135,26 @@ def show_to_dict(report: ShowReport) -> dict[str, Any]:
             "url": f.pretty_url,
             "status_code": f.status_code,
             "error_msg": f.error_msg,
+            "error_category": _flow_error_category(f),
             "req_size_dec": f.req_size_dec,
             "resp_size_raw": f.resp_size_raw,
             "resp_size_dec": f.resp_size_dec,
             "feature_tags": list(f.feature_tags),
+            "connection": f.connection,
         },
+        "error_detail": (
+            {
+                "message": f.error_msg,
+                "category": _flow_error_category(f),
+                "elapsed_ms": f.duration_ms,
+                "request_bytes": f.req_size_dec,
+                "response_bytes": f.resp_size_dec,
+                "response_wire_bytes": f.resp_size_raw,
+                "connection": f.connection,
+            }
+            if _is_err_flow(f)
+            else None
+        ),
         "request_headers": {
             "headers": [[k, v] for k, v in report.req_headers.shown],
             "hidden_count": report.req_headers.hidden_count,
