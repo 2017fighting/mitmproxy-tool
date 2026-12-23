@@ -74,6 +74,10 @@ mitm-inspect trace <file.mitm> <raw-value>
 mitm-inspect body <file.mitm> <#id> --keys
 mitm-inspect body <file.mitm> <#id> --path .data.ancillaries[0]
 
+# Typed schema tree: exact JSON types, nullability, array-of-object variants with counts,
+# required/optional fields per variant, truncated samples, and low-cardinality string enums
+mitm-inspect body <file.mitm> <#id> --schema --path .data.ancillaries
+
 # Extract HTML <form>, hidden inputs, JS state, and JS redirects (works on HTML and [html-in-json])
 mitm-inspect body <file.mitm> <#id> --html
 
@@ -84,6 +88,7 @@ mitm-inspect ws <file.mitm> <#id>
 mitm-inspect search <file.mitm> <pattern> --host api.example.com
 ```
 
+- `body --schema` (`--path` optional, `--side req|resp`, `--max-bytes`, `--json`) distinguishes `int`/`float`/`bool`/`null`, groups heterogeneous arrays of objects by discriminator or key-set with observed counts, marks required/optional fields per variant, surfaces enum candidates for low-cardinality strings, and truncates samples. It downgrades progressively to fit the byte budget and prints next-step hints.
 - When a drilled JSON sub-tree still exceeds `--max-bytes`, `body` downgrades to a **Skeleton** and prints the exact next-step command.
 - Use `ws --all-frames` only when you need to expand collapsed heartbeat runs, and `search --all` only when searching inside **Noise** (such as static JS bundles).
 - **Done when:** you have exact sample payloads and wire formats for every request and parser you need to implement.

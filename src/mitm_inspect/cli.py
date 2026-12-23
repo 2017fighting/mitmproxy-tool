@@ -252,6 +252,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="List object keys or array indices at root or --path.",
     )
     p_body.add_argument(
+        "--schema",
+        dest="schema_view",
+        action="store_true",
+        help="Render a typed JSON schema tree (types, nullability, array variants, enums, samples).",
+    )
+    p_body.add_argument(
         "--html",
         action="store_true",
         help="Extract structured HTML forms, hidden inputs, JS state, and redirects (also works on HTML-in-JSON).",
@@ -762,6 +768,7 @@ def _handle_body(args: argparse.Namespace) -> int:
             keys_only=bool(args.keys),
             html_extract=bool(args.html),
             raw=bool(args.raw),
+            schema=bool(args.schema_view),
             max_bytes=int(args.max_bytes),
         )
     finally:

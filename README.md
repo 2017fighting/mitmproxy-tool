@@ -55,6 +55,7 @@ mitm-inspect trace #42 --header x-csrf-token
 
 # 5. Drill a JSON path or extract HTML forms/JS state
 mitm-inspect body #42 --path .data.items[0]
+mitm-inspect body #42 --schema
 mitm-inspect body #43 --html
 ```
 
@@ -69,7 +70,7 @@ All query subcommands accept `-f/--file`, `--cache-dir`, and `--json`.
 | `overview` | `[CAPTURE]` `--host` `--exclude-host` `--all` `--include-static` `--limit` `--offset` `--json` | Full Host Summary Table and compact chronological Signal timeline (80-row default cap); repeated request bodies collapse as `×N [#a..#b]` with `[repeat]` and expose `duplicate_of`; `--json` adds derivable `error_category` (`tcp_reset`/`timeout`/`tls`/`dns`/`unknown`) |
 | `flows` | `[CAPTURE]` `--host` `--url-pattern REGEX` `--method` `--status CODE\|Nxx\|ERR` `--since ID` `--until ID` `--all` `--json` | Filter Flows directly by host, URL regex, method, status/ERR, and Flow ID range; default Noise filtering matches `overview` |
 | `show` | `<CAPTURE> <ID>` `--all-headers` `--max-bytes` `--json` | Budget-safe (`4096 B` default) single-Flow headers, Skeleton bodies, and decoded hints; ERR Flows include full error string, elapsed, byte counts, and connection/TLS metadata with explicit missing-detail notes |
-| `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, extract HTML/3DS forms & JS state, or output raw decoded bodies |
+| `body` | `<CAPTURE> <ID>` `--side req\|resp` `--path EXPR` `--keys` `--schema` `--html` `--raw` `--max-bytes` `--json` | Drill JSON paths/slices, list keys, render a typed JSON schema tree (`--schema`: types, nullability, heterogeneous array variants grouped by discriminator/key-set with counts, required/optional fields, truncated samples, low-cardinality string enums; budget-safe downgrade + hints), extract HTML/3DS forms & JS state, or output raw decoded bodies |
 | `search` | `<CAPTURE> <PATTERN>` `--host` `--side req\|resp` `--all` `--limit` `--regex`/`-E` `--case-sensitive` `--json` | Fast SQLite FTS5 and regex search across URLs, headers, bodies, WebSocket frames, and decoded artifacts |
 | `trace` | `<CAPTURE> (<VALUE> \| <ID> --field\|--cookie\|--header\|--query NAME)` `--side req\|resp` `--all` `--json` | Trace dynamic parameter Provenance from origin across encoding hops to downstream consumers; container `--field` paths report child paths and missing paths list top-level keys |
 | `cookies` | `[CAPTURE]` `--host` `--json` | Per-host cookie lifecycle (Server `Set-Cookie`, JS-written from prior responses, Pre-existing) |

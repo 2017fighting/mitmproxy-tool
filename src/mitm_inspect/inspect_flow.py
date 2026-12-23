@@ -148,6 +148,7 @@ class BodyView:
     skeleton: SkeletonResult | None = None
     binary_preview: BinaryPreview | None = None
     html_extraction: dict[str, Any] | None = None
+    schema_tree: dict[str, Any] | None = None
     hints: tuple[str, ...] = ()
     downgraded: bool = False
 
@@ -1108,6 +1109,9 @@ def _body_view_to_dict(view: BodyView) -> dict[str, Any]:
     elif view.mode == "skeleton" and view.skeleton is not None:
         out["skeleton_text"] = view.skeleton.text
         out["skeleton"] = view.skeleton.structure
+    elif view.mode == "schema":
+        out["schema_text"] = view.text
+        out["schema"] = view.schema_tree
     elif view.mode == "binary" and view.binary_preview is not None:
         out["binary_preview"] = view.binary_preview.to_dict()
     elif view.mode == "html" and view.html_extraction is not None:
@@ -1276,6 +1280,50 @@ def _suggest_subtree_hints(
         f"mitm-inspect body {display_file} #{flow_id}{side_flag}{path_flag} --max-bytes {bigger}"
     )
     hints.append(f"mitm-inspect body {display_file} #{flow_id}{side_flag}{path_flag} --raw")
+    return tuple(hints)
+
+
+def _suggest_schema_hints(
+    target: Any,
+    *,
+    display_file: str,
+    flow_id: int,
+    side: str,
+    path: str | None,
+    target_bytes: int,
+    max_bytes: int,
+) -> tuple[str, ...]:
+    side_flag = f" --side {side}" if side != "resp" else ""
+    prefix = format_path_prefix(path)
+    base = f"mitm-inspect body {display_file} #{flow_id}{side_flag}"
+    path_flag = f" --path '{prefix}'" if prefix else ""
+    hints: list[str] = []
+
+    if isinstance(target, dict) and target:
+        best_key: str | None = None
+        best_score = -1
+        for k, v in target.items():
+            if isinstance(v, (dict, list)) and v:
+                score = len(json.dumps(v, ensure_ascii=False, separators=(",", ":")))
+                if score > best_score:
+                    best_score = score
+                    best_key = str(k)
+        if best_key is not None:
+            key_seg = (
+                f'["{best_key}"]'
+                if any(c in best_key for c in (".", "[", " "))
+                else f".{best_key}"
+            )
+            drill_path = f"{prefix}{key_seg}"
+            hints.append(f"{base} --path '{drill_path}' --schema")
+    elif isinstance(target, list) and target and isinstance(target[0], (dict, list)):
+        hints.append(f"{base} --path '{prefix}[0]' --schema")
+
+    if target_bytes > max_bytes:
+        bigger = min(max(max_bytes * 4, target_bytes + 512), 65536)
+        hints.append(f"{base}{path_flag} --schema --max-bytes {bigger}")
+    hints.append(f"{base}{path_flag} --keys")
+    hints.append(f"{base}{path_flag} --raw")
     return tuple(hints)
 
 
@@ -1597,11 +1645,14 @@ def query_body(
     keys_only: bool = False,
     html_extract: bool = False,
     raw: bool = False,
+    schema: bool = False,
     max_bytes: int = DEFAULT_BUDGET_BYTES,
 ) -> BodyReport:
     """Query, drill, or summarize a Flow's request or response body."""
     if html_extract and (path or keys_only or raw):
         raise UsageError("--html cannot be combined with --path, --keys, or --raw")
+    if schema and (keys_only or html_extract or raw):
+        raise UsageError("--schema cannot be combined with --keys, --html, or --raw")
 
     flow = load_flow_info(conn, flow_id)
     body = read_body(conn, flow_id, side)
@@ -1632,6 +1683,8 @@ def query_body(
             raise PathResolutionError(f"Flow #{flow_id} has no {side} body to drill with --path {path!r}")
         if keys_only:
             raise PathResolutionError(f"Flow #{flow_id} has no {side} body for --keys")
+        if schema:
+            raise PathResolutionError(f"Flow #{flow_id} has no {side} body for --schema")
         empty_view = BodyView(
             side=side,
             mode="empty",
@@ -1662,6 +1715,10 @@ def query_body(
             raise PathResolutionError(
                 f"Cannot apply --keys to binary {side} body ({content_type or 'binary'})"
             )
+        if schema:
+            raise PathResolutionError(
+                f"Cannot apply --schema to binary {side} body ({content_type or 'binary'})"
+            )
         preview = build_binary_preview(body.data, content_type=content_type)
         hint = f"mitm-inspect export {display_file} #{flow_id} --side {side}"
         bin_view = BodyView(
@@ -1688,8 +1745,8 @@ def query_body(
     text = body.text()
     is_json, parsed = _try_parse_json(text, content_type)
 
-    if (path or keys_only) and not is_json:
-        flag = f"--path {path!r}" if path else "--keys"
+    if (path or keys_only or schema) and not is_json:
+        flag = f"--path {path!r}" if path else ("--schema" if schema else "--keys")
         raise PathResolutionError(
             f"Cannot apply {flag} to non-JSON {side} body ({content_type or 'text'}); "
             f"use `mitm-inspect body {display_file} #{flow_id} --side {side} --raw` or `export`"
@@ -1699,6 +1756,63 @@ def query_body(
         target = resolve_path(parsed, path) if path else parsed
         target_compact = json.dumps(target, ensure_ascii=False, separators=(",", ":"))
         target_bytes = len(target_compact.encode("utf-8"))
+
+        if schema:
+            from mitm_inspect.body_schema import build_body_schema
+
+            schema_hints_list = list(
+                _suggest_schema_hints(
+                    target,
+                    display_file=display_file,
+                    flow_id=flow_id,
+                    side=side,
+                    path=path,
+                    target_bytes=target_bytes,
+                    max_bytes=max_bytes,
+                )
+            )
+            side_label = side.upper()
+            path_label = f" {path}" if path else ""
+            size_label = format_bytes(target_bytes or body.size_dec)
+            header_line = f"Flow #{flow_id} {side_label}{path_label} ({size_label})[schema]"
+            downgrade_line = (
+                f"Downgraded to compact schema "
+                f"({format_bytes(target_bytes)} > budget {format_bytes(max_bytes)})."
+            )
+            while True:
+                hint_lines = "\n".join(f"  {h}" for h in schema_hints_list)
+                chrome_reserve = len(
+                    (
+                        f"{header_line}\n\n\n{downgrade_line}\n\nNEXT:\n{hint_lines}"
+                    ).encode("utf-8")
+                )
+                if chrome_reserve + 64 <= max_bytes or not schema_hints_list:
+                    break
+                schema_hints_list.pop(0)
+            schema_hints = tuple(schema_hints_list)
+            schema_budget = max(64, max_bytes - chrome_reserve - 1)
+            schema_result = build_body_schema(target, max_bytes=schema_budget)
+            schema_view = BodyView(
+                side=side,
+                mode="schema",
+                content_type=content_type,
+                encoding_hint=body.encoding_hint,
+                is_text=True,
+                size_dec=body.size_dec,
+                text=schema_result.text,
+                schema_tree=schema_result.structure,
+                hints=schema_hints,
+                downgraded=schema_result.downgraded,
+            )
+            return BodyReport(
+                flow=flow,
+                side=side,
+                path=path,
+                view=schema_view,
+                raw_mode=False,
+                max_bytes=max_bytes,
+                target_bytes=target_bytes,
+            )
 
         if keys_only:
             kview, kentries = _build_keys_view(
@@ -1876,8 +1990,10 @@ def format_body_text(report: BodyReport) -> str:
 
     parts = [header, report.view.text]
     if report.view.downgraded:
+        downgrade_target = "compact schema" if report.view.mode == "schema" else "Skeleton"
         parts.append(
-            f"\nDowngraded to Skeleton ({format_bytes(report.target_bytes)} > budget {format_bytes(report.max_bytes)})."
+            f"\nDowngraded to {downgrade_target} "
+            f"({format_bytes(report.target_bytes)} > budget {format_bytes(report.max_bytes)})."
         )
     if report.view.hints:
         hint_lines = ["NEXT:"] + [f"  {h}" for h in report.view.hints]
