@@ -156,11 +156,13 @@ class TraceReport:
     sub_traces: tuple[SubFieldTrace, ...] = ()
     target_locator_kind: str | None = None
     target_locator_name: str | None = None
+    later_echoes: tuple[TraceOccurrence, ...] = ()
 
 
 DEFAULT_ALL_FIELDS_MAX_BYTES = 4096
 ALL_FIELDS_MAX_DEPTH = 5
 _MAX_ARRAY_ELEMENT_LEAVES = 64
+_MAX_BATCH_ECHOES = 3
 _TRIVIAL_TRACE_VALUES = frozenset(
     {"true", "false", "null", "none", "undefined", "yes", "no", "ok"}
 )
@@ -1842,6 +1844,7 @@ def _trace_single_value(
     options: TraceOptions,
     allow_unpack: bool = True,
     allow_noise_fallback: bool = True,
+    allow_later_flow_fallback: bool = True,
     target_locator_kind: str | None = None,
     target_locator_name: str | None = None,
 ) -> TraceReport:
@@ -1889,6 +1892,7 @@ def _trace_single_value(
 
     best_primary = _pick_best_origin(prior_signal_resps, is_short=is_short)
     origin: OriginInfo
+    later_echoes: tuple[TraceOccurrence, ...] = ()
 
     if best_primary is not None:
         dup_cnt = 0
@@ -1921,7 +1925,17 @@ def _trace_single_value(
             )
             noise_only_resps = [r for r in noise_resps_all if r.is_noise]
 
-        fallback_candidates = noise_only_resps + later_signal_resps
+        if allow_later_flow_fallback:
+            fallback_candidates = noise_only_resps + later_signal_resps
+            later_noise_resps: list[TraceOccurrence] = []
+        else:
+            fallback_candidates = [
+                r for r in noise_only_resps if layer1_max_id is None or r.flow_id <= layer1_max_id
+            ]
+            later_noise_resps = [
+                r for r in noise_only_resps if layer1_max_id is not None and r.flow_id > layer1_max_id
+            ]
+
         if fallback_candidates:
             # Prefer earlier prior Noise responses before ref_flow_id; otherwise static JS / structured / earliest
             def _fb_key(c: TraceOccurrence) -> tuple[int, int, int, int]:
@@ -1954,6 +1968,27 @@ def _trace_single_value(
                 occurrence=None,
                 provenance_tag="[pre-existing / client-generated]",
             )
+            if not allow_later_flow_fallback:
+                echo_candidates = sorted(
+                    later_signal_resps + later_noise_resps,
+                    key=lambda r: (
+                        1 if r.is_noise else 0,
+                        r.flow_id,
+                        0 if r.is_structured else 1,
+                        r.match_rank,
+                        r.channel,
+                        r.field_path,
+                    ),
+                )
+                seen_echo_keys: set[tuple[int, str, str]] = set()
+                deduped_echoes: list[TraceOccurrence] = []
+                for occ in echo_candidates:
+                    ekey = (occ.flow_id, occ.channel, occ.field_path)
+                    if ekey in seen_echo_keys:
+                        continue
+                    seen_echo_keys.add(ekey)
+                    deduped_echoes.append(occ)
+                later_echoes = tuple(deduped_echoes)
 
     # 4. Build Transform / Hop Chain & grouped Consumers
     hops = _build_hops(origin, all_signal_resps, signal_consumers)
@@ -2004,6 +2039,7 @@ def _trace_single_value(
         sub_traces=tuple(sub_traces),
         target_locator_kind=target_locator_kind,
         target_locator_name=target_locator_name,
+        later_echoes=later_echoes,
     )
 
 
@@ -2442,26 +2478,38 @@ def _collect_all_field_candidates(
     return out, counters
 
 
+def _noise_prefix(occ: TraceOccurrence) -> str:
+    ct = (occ.resp_content_type or "").lower()
+    is_js = "javascript" in ct or occ.path.lower().endswith(".js")
+    if occ.noise_reason == "static" and is_js:
+        return "static JS"
+    if occ.noise_reason == "static":
+        return "static asset"
+    return f"noise:{occ.noise_reason or 'noise'}"
+
+
 def _batch_origin_label(report: TraceReport) -> str:
     origin = report.origin
     occ = origin.occurrence
-    if occ is None:
+    if occ is None or origin.status == "later_flow_fallback":
         return "pre-existing"
     tag = f" {occ.encoding_tag}" if occ.encoding_tag else ""
     if origin.status == "signal":
         return f"#{occ.flow_id} {occ.channel} {occ.field_path}{tag}"
     if occ.is_noise:
-        ct = (occ.resp_content_type or "").lower()
-        is_js = "javascript" in ct or occ.path.lower().endswith(".js")
-        if occ.noise_reason == "static" and is_js:
-            prefix = "static JS"
-        elif occ.noise_reason == "static":
-            prefix = "static asset"
-        else:
-            prefix = f"noise:{occ.noise_reason or 'noise'}"
-    else:
-        prefix = "later flow"
-    return f"{prefix} #{occ.flow_id} {occ.channel} {occ.field_path}{tag}"
+        prefix = _noise_prefix(occ)
+        return f"{prefix} #{occ.flow_id} {occ.channel} {occ.field_path}{tag}"
+    return "pre-existing"
+
+
+def _batch_echo_label(report: TraceReport) -> str:
+    if not report.later_echoes:
+        return "-"
+    occ = report.later_echoes[0]
+    tag = f" {occ.encoding_tag}" if occ.encoding_tag else ""
+    prefix = f"{_noise_prefix(occ)} " if occ.is_noise else ""
+    extra = f" (+{len(report.later_echoes) - 1})" if len(report.later_echoes) > 1 else ""
+    return f"{prefix}#{occ.flow_id} {occ.channel} {occ.field_path}{tag}{extra}"
 
 
 def _batch_hop_chain(report: TraceReport) -> str:
@@ -2525,6 +2573,7 @@ def query_trace_all_fields(
                 decoded_blob=blob,
                 options=trace_opts,
                 allow_unpack=False,
+                allow_later_flow_fallback=False,
             )
             report_cache[cand.value] = report
         items.append(
@@ -2569,17 +2618,20 @@ def _truncate_cell(text: str, max_len: int) -> str:
     return text[: max_len - 3] + "..."
 
 
-def _format_batch_row(item: BatchTraceItem) -> str:
+def _format_batch_row(item: BatchTraceItem, *, include_echo: bool = False) -> str:
     loc = f"{item.kind} {item.locator}"
     value_disp = _short_val_display(item.value, max_len=32)
     enc = item.value_encoding_tag or ""
     value_cell = f"{value_disp} {enc}".strip() if enc else value_disp
-    return (
+    row = (
         f"{_truncate_cell(loc, 44)} | "
         f"{_truncate_cell(value_cell, 36)} | "
         f"{_truncate_cell(_batch_origin_label(item.report), 56)} | "
         f"{_truncate_cell(_batch_hop_chain(item.report), 48)}"
     )
+    if include_echo:
+        row = f"{row} | {_truncate_cell(_batch_echo_label(item.report), 48)}"
+    return row
 
 
 def format_trace_all_fields_text(report: TraceAllFieldsReport, *, display_file: str) -> str:
@@ -2595,7 +2647,12 @@ def format_trace_all_fields_text(report: TraceAllFieldsReport, *, display_file: 
             lines.append(f"Depth limit ({report.max_depth}) omitted {report.omitted_by_depth} nested container(s).")
         return "\n".join(lines)
 
-    column_header = "LOCATOR | VALUE | ORIGIN | HOP CHAIN"
+    has_echoes = any(item.report.later_echoes for item in report.items)
+    column_header = (
+        "LOCATOR | VALUE | ORIGIN | HOP CHAIN | ECHO"
+        if has_echoes
+        else "LOCATOR | VALUE | ORIGIN | HOP CHAIN"
+    )
     separator = "-" * min(len(column_header), 120)
     body_lines = [column_header, separator]
 
@@ -2614,7 +2671,7 @@ def format_trace_all_fields_text(report: TraceAllFieldsReport, *, display_file: 
             f"... ({report.omitted_elements} large-array element(s) omitted after first {_MAX_ARRAY_ELEMENT_LEAVES})"
         )
 
-    all_rows = [_format_batch_row(item) for item in report.items]
+    all_rows = [_format_batch_row(item, include_echo=has_echoes) for item in report.items]
     # Leave one byte for the CLI's trailing newline so stdout stays within --max-bytes.
     budget = max(0, report.max_bytes - 1)
     # Reserve room for header, column header, notes, truncation marker and hints.
@@ -2695,6 +2752,9 @@ def trace_all_fields_to_dict(report: TraceAllFieldsReport) -> dict[str, Any]:
                 "value_encoding_tag": item.value_encoding_tag,
                 "origin": _batch_origin_to_dict(rep.origin),
                 "origin_label": _batch_origin_label(rep),
+                "echoes": [_occ_to_dict(e) for e in rep.later_echoes[:_MAX_BATCH_ECHOES]],
+                "echo_count": len(rep.later_echoes),
+                "echo_label": _batch_echo_label(rep),
                 "hop_chain": _batch_hop_chain(rep),
                 "hops": [
                     {
