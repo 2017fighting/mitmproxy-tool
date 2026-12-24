@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from mitm_inspect.auto_decode import decode_form_urlencoded, decode_multipart_bytes
-from mitm_inspect.error_info import classify_error_category
+from mitm_inspect.error_info import derive_error_category, derive_failure_stage
 from mitm_inspect.errors import (
     FlowNotFoundError,
     MitmInspectError,
@@ -591,13 +591,98 @@ def _flow_error_category(flow: FlowInfo) -> str | None:
         return None
     if flow.error_category:
         return flow.error_category
-    conn = flow.connection or {}
-    client_err = (conn.get("client") or {}).get("error")
-    server_err = (conn.get("server") or {}).get("error")
-    derived = classify_error_category(flow.error_msg, client_err, server_err)
+    derived = derive_error_category(flow.error_msg, flow.connection, scheme=flow.scheme)
     if derived is not None:
         return derived
     return "unknown"
+
+
+_FAILURE_STAGE_LABELS = {
+    "client_abort": "client aborted/reset the request",
+    "tls_handshake": "TLS handshake (TCP connected, TLS not established)",
+    "tcp_connect": "TCP connect (no upstream TCP connection established)",
+    "after_tls": "after TLS established",
+}
+
+
+def _flow_failure_stage(flow: FlowInfo) -> str | None:
+    if flow.error_msg is None:
+        return None
+    return derive_failure_stage(flow.error_msg, flow.connection)
+
+
+def _format_replay_state(conn: dict[str, Any]) -> str:
+    state = conn.get("replay_state")
+    if not isinstance(state, str) or not state:
+        return _MISSING_DETAIL
+    if state == "initial":
+        return "initial (not replayed)"
+    if state.startswith("replayed:"):
+        mode = state.split(":", 1)[1]
+        if mode and mode != "unknown":
+            return f"replayed ({mode} replay)"
+        return "replayed"
+    return state
+
+
+def _short_conn_id(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return value[:8]
+
+
+def _format_conn_source(side_meta: dict[str, Any], flow_id: int) -> str:
+    if not side_meta:
+        return _MISSING_DETAIL
+    first = side_meta.get("first_flow_id")
+    short_id = _short_conn_id(side_meta.get("id"))
+    id_suffix = f" (conn {short_id})" if short_id else ""
+    if not isinstance(first, int):
+        return f"not recorded in Capture{id_suffix}" if id_suffix else _MISSING_DETAIL
+    if first == flow_id:
+        return f"established in this Flow{id_suffix}"
+    if first < flow_id:
+        return f"reused from Flow #{first}{id_suffix}"
+    return f"first seen in Flow #{first}{id_suffix}"
+
+
+def _format_offset(seconds: float) -> str:
+    if abs(seconds) < 1.0:
+        return f"+{seconds * 1000.0:.1f}ms"
+    return f"+{seconds:.3f}s"
+
+
+def _format_conn_timeline(server: dict[str, Any]) -> str | None:
+    timestamps = [
+        server.get("timestamp_start"),
+        server.get("timestamp_tcp_setup"),
+        server.get("timestamp_tls_setup"),
+        server.get("timestamp_end"),
+    ]
+    numeric = [t for t in timestamps if isinstance(t, (int, float))]
+    if not numeric:
+        return None
+    start = server.get("timestamp_start")
+    base = start if isinstance(start, (int, float)) else min(numeric)
+    parts: list[str] = []
+    tcp = server.get("timestamp_tcp_setup")
+    if isinstance(tcp, (int, float)):
+        parts.append(f"TCP {_format_offset(tcp - base)}")
+    tls_established = server.get("tls_established")
+    if tls_established is False:
+        parts.append("TLS never established")
+    elif tls_established is True:
+        tls_setup = server.get("timestamp_tls_setup")
+        if isinstance(tls_setup, (int, float)):
+            parts.append(f"TLS {_format_offset(tls_setup - base)}")
+        else:
+            parts.append("TLS established")
+    end = server.get("timestamp_end")
+    if isinstance(end, (int, float)):
+        parts.append(f"closed {_format_offset(end - base)}")
+    if not parts:
+        return None
+    return " -> ".join(parts)
 
 
 def _format_error_detail_lines(flow: FlowInfo) -> list[str]:
@@ -625,6 +710,10 @@ def _format_error_detail_lines(flow: FlowInfo) -> list[str]:
         )
     category = _flow_error_category(flow) or "unknown"
     lines.append(f"  Category: {category}")
+    stage = _flow_failure_stage(flow)
+    stage_display = _FAILURE_STAGE_LABELS.get(stage, _MISSING_DETAIL) if stage else _MISSING_DETAIL
+    lines.append(f"  Failure stage: {stage_display}")
+    lines.append(f"  Replay state: {_format_replay_state(conn)}")
 
     elapsed = (
         f"{flow.duration_ms:.1f}ms" if flow.duration_ms is not None else _MISSING_DETAIL
@@ -660,6 +749,11 @@ def _format_error_detail_lines(flow: FlowInfo) -> list[str]:
         lines.append(f"  Client connection error: {client_err}")
     if server_err:
         lines.append(f"  Server connection error: {server_err}")
+    lines.append(f"  Client connection source: {_format_conn_source(client, flow.id)}")
+    lines.append(f"  Server connection source: {_format_conn_source(server, flow.id)}")
+    timeline = _format_conn_timeline(server)
+    if timeline:
+        lines.append(f"  Server connection timeline: {timeline}")
     return lines
 
 
@@ -1153,6 +1247,8 @@ def show_to_dict(report: ShowReport) -> dict[str, Any]:
             {
                 "message": f.error_msg,
                 "category": _flow_error_category(f),
+                "failure_stage": _flow_failure_stage(f),
+                "replay_state": (f.connection or {}).get("replay_state"),
                 "elapsed_ms": f.duration_ms,
                 "request_bytes": f.req_size_dec,
                 "response_bytes": f.resp_size_dec,

@@ -12,7 +12,7 @@ from mitm_inspect.schema import SCHEMA_VERSION, open_db
 
 
 def test_search_fts_indexes_urls_headers_bodies_ws_and_artifacts(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION == 10
 
     # Encoded Base64 JSON field inside a form request (decoded into extracted_artifacts)
     encoded_td = (
