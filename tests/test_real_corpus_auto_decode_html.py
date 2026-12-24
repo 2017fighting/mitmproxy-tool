@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REAL_CORPUS_PATH
+from conftest import REAL_CORPUS_PATH, real_corpus_available
 from mitm_inspect.cache import ensure_index
 from mitm_inspect.cli import main
 from mitm_inspect.schema import open_db, read_artifacts
 
 pytestmark = pytest.mark.skipif(
-    not REAL_CORPUS_PATH.is_file(),
+    not real_corpus_available(),
     reason="Real Air Arabia reference capture not available in this environment",
 )
 

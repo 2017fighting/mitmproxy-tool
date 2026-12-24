@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REAL_CORPUS_PATH, make_http_flow, make_tcp_flow, write_capture
+from conftest import (
+    REAL_CORPUS_PATH,
+    make_http_flow,
+    make_tcp_flow,
+    real_corpus_available,
+    write_capture,
+)
 from mitm_inspect.cli import main
 from mitm_inspect.schema import open_db
 from mitm_inspect.cache import ensure_index
@@ -687,7 +693,7 @@ def test_overview_all_include_static_and_feature_tags(
 
 
 @pytest.mark.skipif(
-    not REAL_CORPUS_PATH.is_file(),
+    not real_corpus_available(),
     reason="Real Air Arabia reference capture not available in this environment",
 )
 def test_real_air_arabia_capture_noise_filtering_and_grouping(

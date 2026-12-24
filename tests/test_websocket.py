@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REAL_CORPUS_PATH, make_http_flow, make_ws_flow, write_capture
+from conftest import (
+    REAL_CORPUS_PATH,
+    make_http_flow,
+    make_ws_flow,
+    real_corpus_available,
+    write_capture,
+)
 from mitm_inspect.cache import ensure_index
 from mitm_inspect.cli import main
 from mitm_inspect.schema import open_db
@@ -384,7 +390,7 @@ def test_cli_ws_enforces_default_output_budget_with_next_page_hint(
 
 
 @pytest.mark.skipif(
-    not REAL_CORPUS_PATH.is_file(),
+    not real_corpus_available(),
     reason="Real Air Arabia reference capture not available in this environment",
 )
 def test_real_corpus_vaultwarden_websocket_and_warm_no_mitmproxy_import(

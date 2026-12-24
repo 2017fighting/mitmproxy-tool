@@ -29,7 +29,14 @@ from pathlib import Path
 
 import pytest
 
-from conftest import REAL_CORPUS_PATH, make_http_flow, make_tcp_flow, make_ws_flow, write_capture
+from conftest import (
+    REAL_CORPUS_PATH,
+    make_http_flow,
+    make_tcp_flow,
+    make_ws_flow,
+    real_corpus_available,
+    write_capture,
+)
 from mitm_inspect.cache import ensure_index
 from mitm_inspect.cli import main
 from mitm_inspect.schema import SCHEMA_VERSION, open_db
@@ -550,7 +557,7 @@ print(json.dumps(timings))
 
 
 @pytest.mark.skipif(
-    not REAL_CORPUS_PATH.is_file(),
+    not real_corpus_available(),
     reason="Real Air Arabia reference capture not available in this environment",
 )
 def test_real_corpus_e2e_smoke_all_9_subcommands_warm_under_50ms_and_zero_mitmproxy(

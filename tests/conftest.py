@@ -19,6 +19,14 @@ REAL_CORPUS_PATH = Path(
 )
 
 
+def real_corpus_available() -> bool:
+    """Whether the optional external reference capture is readable."""
+    try:
+        return REAL_CORPUS_PATH.is_file()
+    except OSError:
+        return False
+
+
 def write_capture(path: Path, flows: Iterable[Flow]) -> Path:
     """Serialize real mitmproxy Flow objects to a .mitm file via FlowWriter."""
     with path.open("wb") as fh:
