@@ -371,3 +371,185 @@ def test_trace_all_fields_response_side_excludes_request_query_params(
     req_kinds = {(item["kind"], item["locator"]) for item in json.loads(out_req)["items"]}
     assert ("query", "lang") in req_kinds
     assert ("field", ".requestField") in req_kinds
+
+
+def test_trace_all_fields_never_reports_later_flow_as_causal_origin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Issue #13: client-supplied values echoed by later Flows must not report later Flows as ORIGIN."""
+    cache_dir = tmp_path / "cache"
+    prior_token = "tok-prior-origin-999"
+    secret_input = "secret-input-123"
+    self_echo_input = "self-echo-input-321"
+    later_js_val = "later-js-const-789"
+    client_only = "never-echoed-456"
+
+    cap = write_capture(
+        tmp_path / "later_echo.mitm",
+        [
+            # #1 Earlier genuine Signal origin
+            make_http_flow(
+                method="POST",
+                pretty_host="api.booking.test",
+                path="/api/session",
+                resp_headers={"content-type": "application/json"},
+                resp_content=json.dumps({"data": {"sessionToken": prior_token}}).encode("utf-8"),
+                ts_start=100.0,
+            ),
+            # #2 Traced request with genuine prior token + client-supplied inputs;
+            # its own response echoes self_echo_input
+            make_http_flow(
+                method="POST",
+                pretty_host="api.booking.test",
+                path="/api/payment/ReservationCreate",
+                req_headers={"content-type": "application/json"},
+                req_content=json.dumps(
+                    {
+                        "sessionId": prior_token,
+                        "secretInput": secret_input,
+                        "selfEcho": self_echo_input,
+                        "laterJsVal": later_js_val,
+                        "clientOnly": client_only,
+                    }
+                ).encode("utf-8"),
+                resp_headers={"content-type": "application/json"},
+                resp_content=json.dumps({"ack": {"selfEcho": self_echo_input}}).encode("utf-8"),
+                ts_start=262.0,
+            ),
+            # #3 Later Signal Flow echoing secret_input
+            make_http_flow(
+                method="POST",
+                pretty_host="api.booking.test",
+                path="/api/PaymentConfirmation/bookingloadDetails",
+                resp_headers={"content-type": "application/json"},
+                resp_content=json.dumps({"data": {"echoedSecret": secret_input}}).encode("utf-8"),
+                ts_start=450.0,
+            ),
+            # #4 Second later Signal Flow also echoing secret_input
+            make_http_flow(
+                method="GET",
+                pretty_host="api.booking.test",
+                path="/api/receipt",
+                resp_headers={"content-type": "application/json"},
+                resp_content=json.dumps({"receipt": {"secret": secret_input}}).encode("utf-8"),
+                ts_start=460.0,
+            ),
+            # #5 Later static JS Noise Flow containing later_js_val
+            make_http_flow(
+                method="GET",
+                pretty_host="cdn.booking.test",
+                path="/static/app.js",
+                resp_headers={"content-type": "application/javascript"},
+                resp_content=f'const CFG="{later_js_val}";'.encode("utf-8"),
+                ts_start=470.0,
+            ),
+        ],
+    )
+
+    # 1. JSON mode separates causal origin (unproduced) from later echoes
+    code, out_json, err = _run_cli(
+        [
+            "trace",
+            str(cap),
+            "#2",
+            "--all-fields",
+            "--max-bytes",
+            "12000",
+            "--cache-dir",
+            str(cache_dir),
+            "--json",
+        ],
+        capsys,
+    )
+    assert code == 0, err
+    data = json.loads(out_json)
+    by_key = {(it["kind"], it["locator"]): it for it in data["items"]}
+
+    # Genuine earlier origin still reports as causal origin
+    session_item = by_key[("field", ".sessionId")]
+    assert session_item["origin"]["status"] == "signal"
+    assert session_item["origin"]["occurrence"]["flow_id"] == 1
+    assert session_item["origin_label"] == "#1 resp.json .data.sessionToken"
+    assert session_item["echoes"] == []
+    assert session_item["echo_count"] == 0
+    assert session_item["echo_label"] == "-"
+
+    # Client-supplied secretInput echoed by later Flows #3 and #4 must NOT report them as origin
+    secret_item = by_key[("field", ".secretInput")]
+    assert secret_item["origin"]["status"] == "unproduced"
+    assert secret_item["origin"]["occurrence"] is None
+    assert secret_item["origin_label"] == "pre-existing"
+    assert "later flow" not in secret_item["origin_label"].lower()
+    assert secret_item["hop_chain"] == "-"
+    assert secret_item["hops"] == []
+    assert secret_item["echo_count"] == 2
+    assert [e["flow_id"] for e in secret_item["echoes"]] == [3, 4]
+    assert secret_item["echoes"][0]["field_path"] == ".data.echoedSecret"
+    assert secret_item["echo_label"] == "#3 resp.json .data.echoedSecret (+1)"
+
+    # Flow #2's own response echoing a request field is also not a causal origin of #2's request
+    self_echo_item = by_key[("field", ".selfEcho")]
+    assert self_echo_item["origin"]["status"] == "unproduced"
+    assert self_echo_item["origin"]["occurrence"] is None
+    assert self_echo_item["origin_label"] == "pre-existing"
+    assert self_echo_item["echo_count"] == 1
+    assert self_echo_item["echoes"][0]["flow_id"] == 2
+    assert self_echo_item["echo_label"] == "#2 resp.json .ack.selfEcho"
+
+    # Later static JS Noise Flow #5 must not be reported as causal origin either
+    later_js_item = by_key[("field", ".laterJsVal")]
+    assert later_js_item["origin"]["status"] == "unproduced"
+    assert later_js_item["origin"]["occurrence"] is None
+    assert later_js_item["origin_label"] == "pre-existing"
+    assert later_js_item["echo_count"] == 1
+    assert later_js_item["echoes"][0]["flow_id"] == 5
+    assert later_js_item["echoes"][0]["is_noise"] is True
+    assert later_js_item["echo_label"].startswith("static JS #5")
+
+    # Unproduced value with no echoes has empty echoes
+    client_item = by_key[("field", ".clientOnly")]
+    assert client_item["origin"]["status"] == "unproduced"
+    assert client_item["origin"]["occurrence"] is None
+    assert client_item["origin_label"] == "pre-existing"
+    assert client_item["echoes"] == []
+    assert client_item["echo_count"] == 0
+    assert client_item["echo_label"] == "-"
+
+    # 2. Text table mode keeps ORIGIN causal and isolates later matches in ECHO column
+    code, out_text, err_text = _run_cli(
+        [
+            "trace",
+            str(cap),
+            "#2",
+            "--all-fields",
+            "--cache-dir",
+            str(cache_dir),
+        ],
+        capsys,
+    )
+    assert code == 0, err_text
+    assert err_text == ""
+    assert "LOCATOR | VALUE | ORIGIN | HOP CHAIN | ECHO" in out_text
+    assert "later flow" not in out_text.lower()
+    rows = {
+        line.split(" | ")[0].strip(): [col.strip() for col in line.split(" | ")]
+        for line in out_text.splitlines()
+        if line.startswith("field ")
+    }
+    assert rows["field .sessionId"][2] == "#1 resp.json .data.sessionToken"
+    assert rows["field .sessionId"][4] == "-"
+    assert rows["field .secretInput"][2] == "pre-existing"
+    assert rows["field .secretInput"][3] == "-"
+    assert rows["field .secretInput"][4] == "#3 resp.json .data.echoedSecret (+1)"
+    assert rows["field .clientOnly"][2] == "pre-existing"
+    assert rows["field .clientOnly"][4] == "-"
+
+    # 3. Single-value `trace <value>` mode preserves later_flow_fallback value-identity hint
+    code, out_val, err_val = _run_cli(
+        ["trace", str(cap), secret_input, "--cache-dir", str(cache_dir), "--json"],
+        capsys,
+    )
+    assert code == 0, err_val
+    val_data = json.loads(out_val)
+    assert val_data["origin"]["status"] == "later_flow_fallback"
+    assert val_data["origin"]["occurrence"]["flow_id"] == 3
