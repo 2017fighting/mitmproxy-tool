@@ -123,6 +123,18 @@ The companion Agent Skill lives in [`skills/mitm-inspect/SKILL.md`](skills/mitm-
   ```
   (Or create a chezmoi symlink template `symlink_dot_agents/skills/mitm-inspect` pointing to your local clone path.)
 
+## Releasing
+
+Pushing a version tag runs tests, builds the sdist/wheel, and publishes a GitHub Release:
+
+```bash
+# Bump `project.version` in pyproject.toml and `__version__` in src/mitm_inspect/__init__.py
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The tag must be `v<project.version>` (for example `v0.1.0`); the workflow fails otherwise.
+
 ## Testing
 
 ```bash
