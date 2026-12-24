@@ -143,6 +143,30 @@ def _extract_cert_subject(conn: Any) -> str | None:
     return None
 
 
+def _timestamp(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _bool_or_none(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _state_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    name = _safe_get(value, "name")
+    if isinstance(name, str) and name:
+        return sanitize_str(name.lower()) or None
+    return sanitize_str(str(value)) or None
+
+
 def _extract_conn_side(conn: Any, *, client: bool) -> dict[str, Any]:
     if conn is None:
         return {}
@@ -164,25 +188,113 @@ def _extract_conn_side(conn: Any, *, client: bool) -> dict[str, Any]:
         raw_dict = getattr(conn, "__dict__", {})
         if "alpn_proto_negotiated" in raw_dict:
             alpn = raw_dict.get("alpn_proto_negotiated")
+    conn_id = _safe_get(conn, "id")
     out: dict[str, Any] = {
+        "id": sanitize_str(str(conn_id)) if conn_id else None,
+        "state": _state_text(_safe_get(conn, "state")),
         "address": format_address(primary),
         "peername": format_address(peername),
         "sockname": format_address(_safe_get(conn, "sockname")),
+        "tls_established": _bool_or_none(_safe_get(conn, "tls_established")),
         "tls_version": sanitize_str(str(v)) if (v := _safe_get(conn, "tls_version")) else None,
         "cipher": sanitize_str(str(cipher)) if cipher else None,
         "subject": _extract_cert_subject(conn),
         "alpn": _decode_alpn(alpn),
         "sni": sanitize_str(str(v)) if (v := _safe_get(conn, "sni")) else None,
         "error": sanitize_str(str(v)) if (v := _safe_get(conn, "error")) else None,
+        "timestamp_start": _timestamp(_safe_get(conn, "timestamp_start")),
+        "timestamp_tcp_setup": _timestamp(_safe_get(conn, "timestamp_tcp_setup")),
+        "timestamp_tls_setup": _timestamp(_safe_get(conn, "timestamp_tls_setup")),
+        "timestamp_end": _timestamp(_safe_get(conn, "timestamp_end")),
     }
     return out
 
 
-def extract_connection_metadata(client_conn: Any, server_conn: Any) -> dict[str, Any]:
-    """Capture client/server connection + TLS metadata stored by mitmproxy."""
+def normalize_replay_state(is_replay: Any) -> str:
+    """Normalize mitmproxy's `flow.is_replay` into `initial` / `replayed:<mode>`."""
+    if is_replay is None or is_replay is False:
+        return "initial"
+    if is_replay is True:
+        return "replayed:unknown"
+    text = sanitize_str(str(is_replay)).lower()
+    if not text:
+        return "initial"
+    return f"replayed:{text}"
+
+
+def extract_connection_metadata(
+    client_conn: Any,
+    server_conn: Any,
+    *,
+    is_replay: Any = None,
+) -> dict[str, Any]:
+    """Capture client/server connection + TLS + replay metadata stored by mitmproxy."""
     client = _extract_conn_side(client_conn, client=True)
     server = _extract_conn_side(server_conn, client=False)
     return {
+        "replay_state": normalize_replay_state(is_replay),
         "client": client,
         "server": server,
     }
+
+
+_CLIENT_ABORT_PATTERNS = (
+    "reset by client",
+    "client (cancel)",
+    "client disconnected",
+    "client aborted",
+    "client closed",
+)
+
+
+def derive_failure_stage(error_msg: str | None, conn_meta: dict[str, Any] | None) -> str | None:
+    """Derive the connection stage where an ERR Flow failed.
+
+    Returns `client_abort`, `tls_handshake`, `tcp_connect`, `after_tls`, or `None`
+    when the Capture does not carry enough connection metadata.
+    """
+    conn = conn_meta or {}
+    client = conn.get("client") or {}
+    server = conn.get("server") or {}
+    text = (error_msg or "").lower()
+    if any(p in text for p in _CLIENT_ABORT_PATTERNS):
+        return "client_abort"
+    if not (server.get("address") or server.get("peername")):
+        return None
+    tls_established = server.get("tls_established")
+    if tls_established is False:
+        if server.get("timestamp_tcp_setup") is not None:
+            return "tls_handshake"
+        return "tcp_connect"
+    if tls_established is True and (server.get("tls_version") or server.get("cipher")):
+        return "after_tls"
+    return None
+
+
+def derive_error_category(
+    error_msg: str | None,
+    conn_meta: dict[str, Any] | None,
+    *,
+    scheme: str | None = None,
+) -> str | None:
+    """Classify an ERR Flow using error text first, then connection TLS state.
+
+    An HTTPS Flow whose upstream TCP connection was set up but whose TLS handshake
+    never completed is classified as `tls` even when the recorded error text is a
+    generic `connection closed`.
+    """
+    conn = conn_meta or {}
+    client = conn.get("client") or {}
+    server = conn.get("server") or {}
+    client_err = client.get("error")
+    server_err = server.get("error")
+    base = classify_error_category(error_msg, client_err, server_err)
+    if base == "unknown" and (scheme or "").lower() == "https":
+        tls_established = server.get("tls_established")
+        if (
+            tls_established is False
+            and server.get("timestamp_tcp_setup") is not None
+            and (server.get("sni") or server.get("address") or server.get("peername"))
+        ):
+            return "tls"
+    return base

@@ -22,7 +22,7 @@ from mitm_inspect.auto_decode import (
     decode_value,
 )
 from mitm_inspect.classifier import FlowClassificationInput, classify_flows
-from mitm_inspect.error_info import classify_error_category, extract_connection_metadata
+from mitm_inspect.error_info import derive_error_category, extract_connection_metadata
 from mitm_inspect.errors import CaptureNotFoundError, CaptureReadError
 from mitm_inspect.html_extract import extract_html
 from mitm_inspect.schema import (
@@ -795,11 +795,11 @@ def _extract_http_flow(
             _collect_json_body_artifacts("resp", resp_text, artifacts, decode_memo)
 
     conn_meta = extract_connection_metadata(
-        getattr(flow, "client_conn", None), getattr(flow, "server_conn", None)
+        getattr(flow, "client_conn", None),
+        getattr(flow, "server_conn", None),
+        is_replay=getattr(flow, "is_replay", None),
     )
-    client_err = (conn_meta.get("client") or {}).get("error")
-    server_err = (conn_meta.get("server") or {}).get("error")
-    error_category = classify_error_category(error_msg, client_err, server_err)
+    error_category = derive_error_category(error_msg, conn_meta, scheme=scheme)
 
     return _ExtractedFlow(
         file_seq=file_seq,
@@ -871,10 +871,12 @@ def _extract_tcp_or_other_flow(flow: Any, file_seq: int, *, is_tcp: bool) -> _Ex
     if error_msg:
         tags.append(f"ERR:{_short_error(error_msg)}")
 
-    conn_meta = extract_connection_metadata(client_conn, server_conn)
-    client_err = (conn_meta.get("client") or {}).get("error")
-    server_err = (conn_meta.get("server") or {}).get("error")
-    error_category = classify_error_category(error_msg, client_err, server_err)
+    conn_meta = extract_connection_metadata(
+        client_conn,
+        server_conn,
+        is_replay=getattr(flow, "is_replay", None),
+    )
+    error_category = derive_error_category(error_msg, conn_meta, scheme=scheme)
 
     return _ExtractedFlow(
         file_seq=file_seq,
@@ -990,6 +992,8 @@ def build_index_db(
         init_schema(conn)
 
         flow_rows: list[tuple[Any, ...]] = []
+        seen_client_conns: dict[str, int] = {}
+        seen_server_conns: dict[str, int] = {}
         header_rows: list[tuple[Any, ...]] = []
         body_rows: list[tuple[Any, ...]] = []
         cookie_rows: list[tuple[Any, ...]] = []
@@ -1021,6 +1025,28 @@ def build_index_db(
                 ]
             if cls.noise_reason == "polling" and "polling" not in tags:
                 tags.append("polling")
+            conn_json_out = item.conn_json
+            if item.conn_json:
+                try:
+                    conn_meta_out = json.loads(item.conn_json)
+                except (TypeError, ValueError):
+                    conn_meta_out = None
+                if isinstance(conn_meta_out, dict):
+                    for side_name, registry in (
+                        ("client", seen_client_conns),
+                        ("server", seen_server_conns),
+                    ):
+                        side_meta = conn_meta_out.get(side_name)
+                        if not isinstance(side_meta, dict):
+                            continue
+                        conn_id = side_meta.get("id")
+                        if not conn_id:
+                            continue
+                        first_flow_id = registry.setdefault(str(conn_id), flow_id)
+                        side_meta["first_flow_id"] = first_flow_id
+                    conn_json_out = json.dumps(
+                        conn_meta_out, ensure_ascii=False, separators=(",", ":")
+                    )
             flow_rows.append(
                 (
                     flow_id,
@@ -1050,7 +1076,7 @@ def build_index_db(
                     cls.redirect_parent_id,
                     json.dumps(tags, ensure_ascii=False),
                     item.error_category,
-                    item.conn_json,
+                    conn_json_out,
                 )
             )
             if item.pretty_url:

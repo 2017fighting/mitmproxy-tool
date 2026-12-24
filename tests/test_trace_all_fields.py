@@ -115,7 +115,7 @@ def test_trace_all_fields_json_traces_body_query_cookie_and_custom_header_leaves
 
     amount = by_key[("field", ".booking.amount")]
     assert amount["value"] == "12"
-    assert amount["origin_label"] == "pre-existing"
+    assert amount["origin_label"] == "unproduced"
     assert amount["origin"]["status"] == "unproduced"
 
     # Static JS fallback origin
@@ -127,16 +127,16 @@ def test_trace_all_fields_json_traces_body_query_cookie_and_custom_header_leaves
     query_pnr = by_key[("query", "pnr")]
     assert query_pnr["origin"]["occurrence"]["flow_id"] == 1
     query_lang = by_key[("query", "lang")]
-    assert query_lang["origin_label"] == "pre-existing"
+    assert query_lang["origin_label"] == "unproduced"
     assert ("query", "empty") not in by_key
 
     cookie_session = by_key[("cookie", "SESSION")]
     assert cookie_session["origin"]["occurrence"]["flow_id"] == 1
-    assert by_key[("cookie", "PREEXISTING")]["origin_label"] == "pre-existing"
+    assert by_key[("cookie", "PREEXISTING")]["origin_label"] == "unproduced"
 
     header_trace = by_key[("header", "x-trace-id")]
     assert header_trace["origin"]["occurrence"]["flow_id"] == 1
-    assert by_key[("header", "x-static-flag")]["origin_label"] == "pre-existing"
+    assert by_key[("header", "x-static-flag")]["origin_label"] == "unproduced"
     # Boilerplate headers and non-constant-excluded constants are absent
     assert ("header", "user-agent") not in by_key
     assert ("field", ".flags.confirmed") not in by_key
@@ -154,7 +154,7 @@ def test_trace_all_fields_json_traces_body_query_cookie_and_custom_header_leaves
     assert "field .sessionId" in text
     assert "#1 resp.json .data.sessionToken" in text
     assert "static JS #2" in text
-    assert "pre-existing" in text
+    assert "unproduced" in text
     assert "query pnr" in text
     assert "cookie SESSION" in text
     assert "header x-trace-id" in text
@@ -478,7 +478,7 @@ def test_trace_all_fields_never_reports_later_flow_as_causal_origin(
     secret_item = by_key[("field", ".secretInput")]
     assert secret_item["origin"]["status"] == "unproduced"
     assert secret_item["origin"]["occurrence"] is None
-    assert secret_item["origin_label"] == "pre-existing"
+    assert secret_item["origin_label"] == "unproduced"
     assert "later flow" not in secret_item["origin_label"].lower()
     assert secret_item["hop_chain"] == "-"
     assert secret_item["hops"] == []
@@ -491,7 +491,7 @@ def test_trace_all_fields_never_reports_later_flow_as_causal_origin(
     self_echo_item = by_key[("field", ".selfEcho")]
     assert self_echo_item["origin"]["status"] == "unproduced"
     assert self_echo_item["origin"]["occurrence"] is None
-    assert self_echo_item["origin_label"] == "pre-existing"
+    assert self_echo_item["origin_label"] == "unproduced"
     assert self_echo_item["echo_count"] == 1
     assert self_echo_item["echoes"][0]["flow_id"] == 2
     assert self_echo_item["echo_label"] == "#2 resp.json .ack.selfEcho"
@@ -500,7 +500,7 @@ def test_trace_all_fields_never_reports_later_flow_as_causal_origin(
     later_js_item = by_key[("field", ".laterJsVal")]
     assert later_js_item["origin"]["status"] == "unproduced"
     assert later_js_item["origin"]["occurrence"] is None
-    assert later_js_item["origin_label"] == "pre-existing"
+    assert later_js_item["origin_label"] == "unproduced"
     assert later_js_item["echo_count"] == 1
     assert later_js_item["echoes"][0]["flow_id"] == 5
     assert later_js_item["echoes"][0]["is_noise"] is True
@@ -510,7 +510,7 @@ def test_trace_all_fields_never_reports_later_flow_as_causal_origin(
     client_item = by_key[("field", ".clientOnly")]
     assert client_item["origin"]["status"] == "unproduced"
     assert client_item["origin"]["occurrence"] is None
-    assert client_item["origin_label"] == "pre-existing"
+    assert client_item["origin_label"] == "unproduced"
     assert client_item["echoes"] == []
     assert client_item["echo_count"] == 0
     assert client_item["echo_label"] == "-"
@@ -538,10 +538,10 @@ def test_trace_all_fields_never_reports_later_flow_as_causal_origin(
     }
     assert rows["field .sessionId"][2] == "#1 resp.json .data.sessionToken"
     assert rows["field .sessionId"][4] == "-"
-    assert rows["field .secretInput"][2] == "pre-existing"
+    assert rows["field .secretInput"][2] == "unproduced"
     assert rows["field .secretInput"][3] == "-"
     assert rows["field .secretInput"][4] == "#3 resp.json .data.echoedSecret (+1)"
-    assert rows["field .clientOnly"][2] == "pre-existing"
+    assert rows["field .clientOnly"][2] == "unproduced"
     assert rows["field .clientOnly"][4] == "-"
 
     # 3. Single-value `trace <value>` mode preserves later_flow_fallback value-identity hint

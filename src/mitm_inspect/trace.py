@@ -2491,15 +2491,15 @@ def _noise_prefix(occ: TraceOccurrence) -> str:
 def _batch_origin_label(report: TraceReport) -> str:
     origin = report.origin
     occ = origin.occurrence
-    if occ is None or origin.status == "later_flow_fallback":
-        return "pre-existing"
+    if occ is None or origin.status in ("later_flow_fallback", "unproduced"):
+        return "unproduced"
     tag = f" {occ.encoding_tag}" if occ.encoding_tag else ""
     if origin.status == "signal":
         return f"#{occ.flow_id} {occ.channel} {occ.field_path}{tag}"
     if occ.is_noise:
         prefix = _noise_prefix(occ)
         return f"{prefix} #{occ.flow_id} {occ.channel} {occ.field_path}{tag}"
-    return "pre-existing"
+    return "unproduced"
 
 
 def _batch_echo_label(report: TraceReport) -> str:
